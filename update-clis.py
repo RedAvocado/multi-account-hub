@@ -104,6 +104,24 @@ def update_codex():
     log(f"Codex updated to {version}; previous release retained")
 
 
+def link_codex_command():
+    # Make the terminal `codex` follow the hub release. ~/.local/bin precedes
+    # /opt/homebrew/bin on PATH, whose root-owned npm copy cannot self-update.
+    link = CLAUDE.parent / "codex"
+    target = CURRENT / "node_modules/.bin/codex"
+    if link.is_symlink() and os.readlink(link) == str(target):
+        return
+    if link.exists() and not link.is_symlink():
+        raise RuntimeError(f"{link} is not a symlink; left unchanged")
+    temporary = link.with_name(f".codex-link-{os.getpid()}")
+    try:
+        temporary.symlink_to(target)
+        os.replace(temporary, link)
+    finally:
+        temporary.unlink(missing_ok=True)
+    log(f"Linked {link} to the hub Codex release")
+
+
 def update_claude():
     if not CLAUDE.is_file():
         raise RuntimeError("native Claude executable is missing")
@@ -111,6 +129,36 @@ def update_claude():
     run([str(CLAUDE), "update"], timeout=300)
     after = run([str(CLAUDE), "--version"], timeout=20).stdout.strip()
     log(f"Claude check completed: {before} -> {after}")
+
+
+PROXY_CONFIG = BASE / "guarded-config.yaml"
+CLAUDE_UA_LINE = re.compile(r'^(\s+user-agent:\s*)"claude-cli/[^"]*"', re.MULTILINE)
+
+
+def sync_claude_header_version():
+    # The proxy reports one Claude Code version upstream for every request, and its
+    # compiled-in default goes stale (newer models reject old versions). Keep the
+    # configured version equal to the installed, just-updated Claude Code. The proxy
+    # hot-reloads its config, so no restart is needed.
+    output = run([str(CLAUDE), "--version"], timeout=20).stdout.strip()
+    match = re.match(r"(\d+\.\d+\.\d+) \(Claude Code\)", output)
+    if not match:
+        raise RuntimeError("installed Claude version could not be verified")
+    wanted = f'claude-cli/{match.group(1)} (external, cli)'
+    text = PROXY_CONFIG.read_text(encoding="utf-8")
+    if len(CLAUDE_UA_LINE.findall(text)) != 1:
+        raise RuntimeError("expected exactly one Claude user-agent line in proxy config")
+    updated = CLAUDE_UA_LINE.sub(lambda m: f'{m.group(1)}"{wanted}"', text)
+    if updated == text:
+        return
+    temporary = PROXY_CONFIG.with_name(f".{PROXY_CONFIG.name}.{os.getpid()}")
+    try:
+        temporary.write_text(updated, encoding="utf-8")
+        os.chmod(temporary, PROXY_CONFIG.stat().st_mode & 0o777)
+        os.replace(temporary, PROXY_CONFIG)
+    finally:
+        temporary.unlink(missing_ok=True)
+    log(f"Proxy Claude version set to {match.group(1)}")
 
 
 def main():
@@ -121,13 +169,30 @@ def main():
         except BlockingIOError:
             return
         failures = 0
-        for name, fn in (("Codex", update_codex), ("Claude", update_claude)):
+        for name, fn in (("Codex", update_codex), ("Codex command", link_codex_command),
+                         ("Claude", update_claude),
+                         ("Proxy Claude version", sync_claude_header_version)):
             try:
                 fn()
             except Exception as exc:
                 failures += 1
                 # Avoid storing subprocess output, environment, or request contents.
-                log(f"{name} update check failed: {type(exc).__name__}")
+                # RuntimeError messages are written by this script and safe to log;
+                # a failed command logs only its program name and exit status.
+                detail = type(exc).__name__
+                if isinstance(exc, RuntimeError):
+                    detail += f": {exc}"
+                elif isinstance(exc, subprocess.CalledProcessError):
+                    detail += f": {Path(str(exc.cmd[0])).name} {exc.cmd[1] if len(exc.cmd) > 1 else ''} exited {exc.returncode}"
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    detail += f": {Path(str(exc.cmd[0])).name} timed out"
+                log(f"{name} update check failed: {detail}")
+        # Add Codex models the upstream proxy catalog has not listed yet.
+        try:
+            run(["/usr/bin/python3", str(BASE / "scripts/sync-model-catalogs.py")], timeout=120)
+        except Exception as exc:
+            failures += 1
+            log(f"Model catalog sync failed: {type(exc).__name__}")
         if failures:
             raise SystemExit(1)
 
