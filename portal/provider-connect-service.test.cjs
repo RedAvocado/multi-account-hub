@@ -33,7 +33,7 @@ test('provider logins are isolated per person and hand the verified staged crede
     assert.notEqual(children[0].stage,children[1].stage);
     assert.equal((await connect.status({...riley,id:'other-session'})).status,'idle');
     await assert.rejects(connect.submit(riley,{callback:'http://localhost:54545/callback?state=wrong&code=abc'}),e=>e.status===400);
-    await connect.submit(riley,{callback:`http://localhost:54545/callback?state=${'a'.repeat(32)}&code=abc`});
+    await connect.submit(riley,{callback:`localhost:54545/callback?state=${'a'.repeat(32)}&code=abc`});
     const c=children.find(x=>x.args.includes('-claude-login'));
     fs.writeFileSync(path.join(c.stage,'auth','one.json'),JSON.stringify({type:'claude',email:'riley@example.com',access_token:'test',refresh_token:'test'}));
     c.process.exitCode=0;c.process.emit('close',0);

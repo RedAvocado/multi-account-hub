@@ -106,11 +106,6 @@ test('already shared owner-style setup migrates from private auth/device key wit
 });
 
 for (const [name, setup, error] of [
-  ['custom top-level config', f => f.write('.dittodub-provider-hub/codex/config.toml', 'model = "keep"\n' + legacy), /deliberate merge/],
-  ['custom MCP config', f => f.write('.dittodub-provider-hub/codex/config.toml', legacy + '\n[mcp_servers.keep]\ncommand = "keep"\n'), /deliberate merge/],
-  ['custom plugins', f => f.write('.dittodub-provider-hub/codex/plugins/keep.json', 'keep'), /custom files/],
-  ['custom instructions', f => f.write('.dittodub-provider-hub/codex/AGENTS.md', 'Keep HUB instructions'), /custom files/],
-  ['custom Claude skills', f => f.write('.dittodub-provider-hub/claude/skills/custom/SKILL.md', 'keep'), /custom files/],
   ['unexpected config link', f => fs.symlinkSync(f.write('other-config', personal), f.config), /links elsewhere/],
   ['broken config link', f => fs.symlinkSync(path.join(f.home, 'absent'), f.config), /links elsewhere/],
   ['circular config link', f => fs.symlinkSync(f.config, f.config), /links elsewhere/],
@@ -128,12 +123,52 @@ for (const [name, setup, error] of [
   assert.equal(fs.existsSync(path.join(f.home, '.codex/plugins')), false);
 });
 
-test('changes after preflight are detected before linking', t => {
+test('changes after preflight are merged, not lost', t => {
   const f = fixture(t); f.credentials();
   const plan = f.plan();
   f.write('.dittodub-provider-hub/codex/AGENTS.md', 'keep concurrent edit');
-  assert.throws(() => plan.apply(), /custom files/);
-  assert.equal(fs.existsSync(f.config), false);
+  plan.apply();
+  assert.equal(fs.readFileSync(path.join(f.home, '.codex/AGENTS.md'), 'utf8'), 'keep concurrent edit');
+  assert.ok(fs.lstatSync(path.join(f.codex, 'AGENTS.md')).isSymbolicLink());
+});
+
+test('earlier unshared HUB content merges into PERSONAL without overwriting it, with backups', t => {
+  const f = fixture(t); f.seed(); f.credentials();
+  const hubHome = f.codex;
+  f.write('.dittodub-provider-hub/codex/config.toml', 'model = "hub-only"\n' + legacy +
+    '\n[mcp_servers.keep]\ncommand = "keep"\nargs = ["--allow-passwords"]\n[mcp_servers.keep.env]\nMODE = "1"\n' +
+    '[mcp_servers.example]\ncommand = "hub-version"\n' +
+    '[mcp_servers.private]\ncommand = "x"\n[mcp_servers.private.env]\nAPI_TOKEN = "abc"\n' +
+    '[mcp_servers.local]\ncommand = "' + hubHome + '/bin/tool"\n' +
+    '[plugins."hub@local"]\nenabled = true\n[desktop]\nmode = "hub"\n');
+  f.write('.dittodub-provider-hub/codex/plugins/cache/example/plugin.json', '{"name":"hub-version"}');
+  f.write('.dittodub-provider-hub/codex/plugins/cache/hub/2.0/plugin.json', 'hub plugin');
+  f.write('.dittodub-provider-hub/codex/AGENTS.md', 'Keep HUB instructions');
+  f.write('.dittodub-provider-hub/claude/skills/custom/SKILL.md', 'hub skill');
+  const log = t.mock.method(console, 'log', () => {});
+  f.plan().apply();
+  const config = fs.readFileSync(path.join(f.home, '.codex/config.toml'), 'utf8');
+  assert.ok(config.startsWith(personal));
+  assert.match(config, /\[mcp_servers\.keep\]\ncommand = "keep"/);
+  assert.match(config, /\[mcp_servers\.keep\.env\]\nMODE = "1"/);
+  assert.match(config, /\[plugins\."hub@local"\]/);
+  for (const absent of ['hub-version', 'API_TOKEN', hubHome, 'hub-only', '[desktop]', key, 'model_providers.dittodub']) {
+    assert.ok(!config.includes(absent), absent);
+  }
+  assert.equal(fs.readFileSync(path.join(f.home, '.codex/plugins/cache/example/plugin.json'), 'utf8'), '{"name":"example"}');
+  assert.equal(fs.readFileSync(path.join(f.home, '.codex/plugins/cache/hub/2.0/plugin.json'), 'utf8'), 'hub plugin');
+  assert.equal(fs.readFileSync(path.join(f.home, '.claude/skills/custom/SKILL.md'), 'utf8'), 'hub skill');
+  assert.match(fs.readFileSync(path.join(f.home, '.codex/AGENTS.md'), 'utf8'), /^Use the shared instructions\.\n[^]*Keep HUB instructions$/);
+  for (const name of ['config.toml', 'plugins', 'AGENTS.md']) assert.ok(fs.lstatSync(path.join(f.codex, name)).isSymbolicLink());
+  const backups = fs.readdirSync(path.join(f.root, 'backups')).flatMap(dir => fs.readdirSync(path.join(f.root, 'backups', dir)));
+  for (const name of ['codex-config.toml', 'codex-plugins', 'codex-AGENTS.md', 'claude-skills', 'personal-codex-config.toml', 'personal-codex-AGENTS.md']) {
+    assert.ok(backups.includes(name), name);
+  }
+  assert.ok(log.mock.calls.some(call => /not carried over.*mcp_servers\.private/.test(call.arguments[0])));
+  // Reruns are no-ops once linked.
+  const after = fs.readFileSync(path.join(f.home, '.codex/config.toml'), 'utf8');
+  f.plan().apply();
+  assert.equal(fs.readFileSync(path.join(f.home, '.codex/config.toml'), 'utf8'), after);
 });
 
 test('shared config is never a credential source and arbitrary symlinks remain rejected in the usage reader', t => {
@@ -178,7 +213,6 @@ test('usage main uses private connection, installs overrides before links/refres
   const client = {close() { calls.push('close'); }, async request(tag, payload) {
     calls.push(tag);
     if (tag === 'server.getConfig') return {settings: structuredClone(settings), providers: []};
-    if (tag === 'server.getSettings') return structuredClone(settings);
     if (tag === 'server.updateSettings') {
       const mutation = payload.providerInstanceMutation;
       if (mutation) {

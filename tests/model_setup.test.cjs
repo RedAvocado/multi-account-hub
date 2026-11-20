@@ -77,12 +77,12 @@ test('provider ID collision stops before mutation and legacy setup remains Codex
 
 function fakeClient(settings, {beforeWrite, brokenDriver} = {}) {
   const updates = [];
-  let refreshed = false;
+  let refreshed = false, configReads = 0;
   return {updates, async request(tag, payload) {
-    if (tag === 'server.getConfig') return {settings: structuredClone(settings), providers: []};
-    if (tag === 'server.getSettings') {
-      beforeWrite?.(settings);
-      return structuredClone(settings);
+    // T3 has no server.getSettings; setup re-reads getConfig before each write.
+    if (tag === 'server.getConfig') {
+      if (configReads++) beforeWrite?.(settings);
+      return {settings: structuredClone(settings), providers: []};
     }
     if (tag === 'server.updateSettings') {
       const mutation = payload.providerInstanceMutation;

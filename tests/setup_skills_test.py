@@ -90,15 +90,21 @@ sys.exit(subprocess.run([{shutil.which('node')!r}, '-e', "require(process.argv[1
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), 'previous builtin')
 
-    def test_custom_skills_conflict_stops_before_either_provider_is_changed(self):
+    def test_custom_hub_skills_merge_into_personal_and_are_backed_up(self):
         custom = self.hub / 'claude/skills/custom'
         custom.mkdir(parents=True)
         (custom / 'SKILL.md').write_text('keep me')
-        result = self.run_setup(success=False)
-        self.assertIn('Merge those skills', result.stderr)
-        self.assertEqual((custom / 'SKILL.md').read_text(), 'keep me')
-        self.assertFalse((self.hub / 'codex/skills').exists())
-        self.assertNotIn('Paste', result.stdout)
+        existing = self.home / '.claude/skills/custom'
+        existing.mkdir(parents=True)
+        (existing / 'SKILL.md').write_text('personal wins')
+        (custom.parent / 'hub-only').mkdir()
+        (custom.parent / 'hub-only/SKILL.md').write_text('hub skill')
+        self.run_setup()
+        self.assertEqual((existing / 'SKILL.md').read_text(), 'personal wins')
+        self.assertEqual((self.home / '.claude/skills/hub-only/SKILL.md').read_text(), 'hub skill')
+        self.assertTrue((self.hub / 'claude/skills').is_symlink())
+        backups = list((self.hub / 'backups').glob('*/claude-skills/custom/SKILL.md'))
+        self.assertEqual([path.read_text() for path in backups], ['keep me'])
 
     def test_unrelated_link_is_preserved(self):
         other = self.home / 'other-skills'

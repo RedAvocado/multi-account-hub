@@ -88,10 +88,12 @@ What the hub adds:
 ### Choosing an account
 
 New sessions use a weighted choice among the member's permitted, available
-accounts. More remaining quota gets more weight, which spreads load. Quota that
-would otherwise expire unused gets up to eight times the weight: an account
-with half its week left and a reset tomorrow leads over a freshly reset one,
-which still gets a real share. Five-hour windows don't add this pull, because
+accounts. More remaining quota gets more weight, which spreads load. When quota
+is ahead of its reset schedule, its weight instead reflects how quickly the
+usable quota needs to be spent before renewal, capped at eight times a full,
+unhurried account's weight. This lets even a partly spent account renewing in
+a few hours lead over a fuller account renewing next week. The fuller account
+still gets a share. Five-hour windows don't add this pull, because
 their capacity comes back within hours. Every applicable window counts, so an
 empty weekly quota cannot be offset by a full five-hour quota. Claude
 model-specific limits apply only to that model family; Cowork limits do not
@@ -139,12 +141,15 @@ existing session bindings and falls back to equal weighting for new sessions.
 
 Weights use relative percentages, without guessing different plans' token
 capacities. Accounts with banked Codex resets expiring within seven days receive
-up to 4× the weight for new sessions. More available credits and nearer
-expirations strengthen the preference, while actual quota and the 3% admission
-reserve still apply. Credit details refresh every five minutes and when the
-available count changes, with a separate 15-minute freshness limit. An uncertain
-count change suppresses the credit bonus. Account priority and primary/access
-permissions still apply.
+up to 4× the weight for new sessions. When a used account's next available
+banked reset expires within 48 hours, routing treats that expiry as the account's
+renewal deadline and applies the same spend-rate score as a normal renewal,
+without multiplying by the low-headroom penalty again or stacking the broader
+credit bonus. More available credits and nearer expirations strengthen
+the preference, while actual quota and the 3% admission reserve still apply.
+Credit details refresh every five minutes and when the available count changes,
+with a separate 15-minute freshness limit. An uncertain count change suppresses
+the credit bonus. Account priority and primary/access permissions still apply.
 Replacing the plugin resets its in-memory bindings once; normal quota updates
 do not move healthy sessions.
 
@@ -170,6 +175,11 @@ limits are not added together. The monitor samples in the background and keeps
 one day of private history across restarts. Refills, reset crossings and gaps
 longer than three minutes are excluded. Rates start after five observed minutes;
 partial windows show their observed duration as history builds.
+
+The same dashboard also shows activity by hub member: model request counts and
+traffic in the trailing 10 minutes, 24 hours, and 1 week. The gateway records
+aggregate counters by authenticated member without retaining prompts or
+responses, and keeps those buckets privately for 90 days.
 
 The monitor also checks Claude's paid extra usage setting. It discovers
 connected Claude accounts every minute, including disabled or unassigned ones,
@@ -357,10 +367,15 @@ config link directly to `~/.codex/config.toml` with private HUB auth/device
 credentials. Before linking, it backs up the old minimal config and empty
 or built-in-only folders under `~/.dittodub-provider-hub/backups`. Those
 backups can contain the old device credential and remain private.
-Custom HUB config, plugins, skills, or instructions stop migration before
-enrollment. Preserve common settings by merging them into PERSONAL, or
-keep HUB-only overrides in T3 launch arguments, then move the old path
-aside and rerun. Do not copy HUB credential fields into PERSONAL.
+Custom HUB config, plugins, skills, or instructions (for example from
+using HUB Codex before sharing existed) are merged into PERSONAL instead
+of stopping setup. Missing plugin and skill files are copied, PERSONAL wins
+where both differ, HUB `AGENTS.md` text is appended, and HUB
+`[mcp_servers.*]` and `[plugins.*]` tables that PERSONAL lacks are appended
+to `~/.codex/config.toml`. Tables that name the private HUB home or hold
+credentials are never copied. Setup lists what it left behind. Both the
+original HUB path and the previous PERSONAL file are kept under
+`~/.dittodub-provider-hub/backups`.
 Unexpected/broken links, symlinked PERSONAL source paths, unsafe private
 files, and disagreeing HUB credentials are rejected. Interrupted setup
 can be rerun using the saved private connection.

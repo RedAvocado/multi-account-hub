@@ -11,7 +11,7 @@ index 2e159d4..22b997e 100644
  require (
  	github.com/router-for-me/CLIProxyAPI/v8 v8.0.0
 diff --git a/main.go b/main.go
-index 3a3a1b3..c8e4459 100644
+index 3a3a1b3..c207d79 100644
 --- a/main.go
 +++ b/main.go
 @@ -50,7 +50,9 @@ import (
@@ -29,7 +29,7 @@ index 3a3a1b3..c8e4459 100644
  )
  
 -const pluginVersion = "0.5.0"
-+const pluginVersion = "0.8.0"
++const pluginVersion = "0.9.0"
  
  // configUIPath is the resource path shown as a menu page in the management panel,
  // served at /v0/resource/plugins/key-router/config.
@@ -345,10 +345,10 @@ index 3a3a1b3..c8e4459 100644
  func loadedConfig() *routingTable {
 diff --git a/quota.go b/quota.go
 new file mode 100644
-index 0000000..7c73b7a
+index 0000000..6ff108d
 --- /dev/null
 +++ b/quota.go
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,387 @@
 +package main
 +
 +import (
@@ -482,24 +482,34 @@ index 0000000..7c73b7a
 +	return value
 +}
 +
-+// maxExpiryBoost caps how strongly quota that would otherwise expire unused
-+// pulls new sessions. The cap is deliberately higher than the old 4x limit:
-+// once a long window is in its final hours, its quota needs a strong pull to
-+// be spent before the reset. The admission reserve still prevents a draining
-+// account from receiving new sessions when a healthier account exists.
-+const maxExpiryBoost = 8.0
++// maxExpiryWeight bounds renewal urgency relative to a full, unhurried
++// account (weight 1). It caps the final renewal score, not a multiplier of
++// the headroom score: doing the latter penalizes low remaining quota twice
++// and lets a distant renewal outrank quota that must be spent within hours.
++const maxExpiryWeight = 8.0
++
++// A banked reset is a one-time seven-day credit. In its final 48 hours, a
++// used account should spend its remaining quota as if that credit were the
++// account's next quota renewal. Credits farther out keep the ordinary banked
++// reset preference below.
++const (
++	bankedResetUrgencyHorizon = 48 * time.Hour
++	bankedResetWindow         = 7 * 24 * time.Hour
++)
 +
 +// Scores are admission hints, not a token-capacity estimate. The tightest
 +// relevant quota controls the base weight, so load stays balanced by headroom.
-+// Expiry pressure then multiplies it: an account whose long-window quota is
-+// ahead of schedule (much left, little time until reset) gets up to
-+// maxExpiryBoost times the weight, so quota that resets soon is spent first.
++// When quota is ahead of its reset schedule, the required spend rate becomes
++// the score instead. This lets a partly spent account renewing within hours
++// outrank a fuller account renewing next week. The admission reserve still
++// excludes draining accounts whenever a healthy alternative exists.
 +func quotaScore(candidate pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) (float64, bool, float64) {
 +	headroom, known := quotaHeadroom(candidate, model, snapshot, now)
 +	if !known {
 +		return 0, false, headroom
 +	}
 +	weight, pace := math.Inf(1), math.Inf(1)
++	usable := math.Max(0, (headroom/100-0.03)/0.97)
 +	quota := snapshot.Accounts[candidate.ID]
 +	for _, window := range quota.Windows {
 +		if !validQuotaWindow(window, candidate.Provider, model, quota.CheckedAt, now) {
@@ -512,14 +522,37 @@ index 0000000..7c73b7a
 +		// tightest long window bounds how much extra work the account can take.
 +		if duration := windowDuration(window); duration >= 24*time.Hour && window.ResetsAt != nil {
 +			left := math.Max(time.Minute.Seconds(), math.Min(duration.Seconds(), window.ResetsAt.Sub(now).Seconds())) / duration.Seconds()
-+			pace = math.Min(pace, r/left)
++			pace = math.Min(pace, usable/left)
 +		}
 +	}
-+	boost := 1.0
-+	if !math.IsInf(pace, 1) {
-+		boost = math.Max(1, math.Min(maxExpiryBoost, pace))
++	var bankedDeadline time.Time
++	bankedSoon := false
++	if candidate.Provider == "codex" {
++		bankedDeadline, bankedSoon = bankedResetDeadline(quota.ResetCredits, now)
 +	}
-+	return math.Max(0.0025, weight*boost) * bankedResetMultiplier(candidate.Provider, quota.ResetCredits, now), true, headroom
++	used := headroom < 100
++	if used && bankedSoon {
++		// A near-expiring reset is an effective renewal deadline. Use the same
++		// pace calculation as a normal long-window reset, but do not stack the
++		// broader banked-credit bonus on top of it below.
++		left := math.Max(time.Minute.Seconds(), bankedDeadline.Sub(now).Seconds()) / bankedResetWindow.Seconds()
++		bankedPace := usable / left
++		// This deadline is an additional renewal event. A later plan-window
++		// renewal must not dilute the urgency of a reset expiring sooner.
++		if math.IsInf(pace, 1) {
++			pace = bankedPace
++		} else {
++			pace = math.Max(pace, bankedPace)
++		}
++	}
++	if !math.IsInf(pace, 1) && pace > 1 {
++		weight = math.Max(weight, math.Min(maxExpiryWeight, pace))
++	}
++	bankedMultiplier := bankedResetMultiplier(candidate.Provider, quota.ResetCredits, now)
++	if used && bankedSoon {
++		bankedMultiplier = 1
++	}
++	return math.Max(0.0025, weight) * bankedMultiplier, true, headroom
 +}
 +
 +// windowDuration prefers the reported length and falls back to the label.
@@ -538,9 +571,38 @@ index 0000000..7c73b7a
 +	return 0
 +}
 +
-+// Banked resets favor new sessions on accounts whose credits will expire soon.
-+// They are not usable quota: zero exclusion and the admission reserve still
-+// apply, and selection never redeems a credit or moves a healthy binding.
++// bankedResetDeadline returns the earliest available reset credit that expires
++// in the urgency horizon. It respects the provider's available count when the
++// detailed expiration list contains more grants than are currently usable.
++func bankedResetDeadline(credits *resetCredits, now time.Time) (time.Time, bool) {
++	if credits == nil || credits.AvailableCount <= 0 || credits.AvailableCount > 1000 ||
++		credits.CheckedAt.IsZero() || now.Sub(credits.CheckedAt) > 15*time.Minute || credits.CheckedAt.After(now.Add(5*time.Second)) ||
++		len(credits.Expirations) > 1000 {
++		return time.Time{}, false
++	}
++	expirations := append([]time.Time(nil), credits.Expirations...)
++	sort.Slice(expirations, func(i, j int) bool { return expirations[i].Before(expirations[j]) })
++	available := credits.AvailableCount
++	for _, expiration := range expirations {
++		if !expiration.After(now) {
++			continue
++		}
++		if available == 0 {
++			break
++		}
++		available--
++		if expiration.Sub(now) <= bankedResetUrgencyHorizon {
++			return expiration, true
++		}
++	}
++	return time.Time{}, false
++}
++
++// The ordinary banked-reset bonus favors new sessions on accounts whose
++// credits will expire soon. An imminent reset on a used account is handled as
++// a renewal deadline by quotaScore instead. Banked resets are not usable quota:
++// zero exclusion and the admission reserve still apply, and selection never
++// redeems a credit or moves a healthy binding.
 +func bankedResetMultiplier(provider string, credits *resetCredits, now time.Time) float64 {
 +	if provider != "codex" || credits == nil || credits.AvailableCount <= 0 || credits.AvailableCount > 1000 ||
 +		credits.CheckedAt.IsZero() || now.Sub(credits.CheckedAt) > 15*time.Minute || credits.CheckedAt.After(now.Add(5*time.Second)) ||
@@ -676,10 +738,10 @@ index 0000000..7c73b7a
 +}
 diff --git a/quota_test.go b/quota_test.go
 new file mode 100644
-index 0000000..3d05fd2
+index 0000000..1d1da19
 --- /dev/null
 +++ b/quota_test.go
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,691 @@
 +package main
 +
 +import (
@@ -914,8 +976,8 @@ index 0000000..3d05fd2
 +		}
 +	}
 +	share := float64(expiring) / n
-+	if share < 0.715 || share > 0.745 {
-+		t.Fatalf("one credit expiring tomorrow should receive about 73%% of equal-headroom starts, got %.3f", share)
++	if share < 0.86 || share > 0.91 {
++		t.Fatalf("one used account with a reset expiring tomorrow should receive about 89%% of equal-headroom starts, got %.3f", share)
 +	}
 +	// Credit preference must not admit new sessions on the 3% reserve.
 +	remaining := 3.0
@@ -943,6 +1005,103 @@ index 0000000..3d05fd2
 +		if got, _ := bestForSession(user, req, candidates, nil, initial, now); got != first {
 +			t.Fatal("expiring credits moved an established healthy binding")
 +		}
++	}
++}
++
++func TestBankedResetWithin48HoursMatchesQuotaRenewalPressure(t *testing.T) {
++	now := time.Now()
++	remaining := 80.0
++	candidate := pluginapi.SchedulerAuthCandidate{ID: "used", Provider: "codex"}
++	deadline := now.Add(36 * time.Hour)
++	laterQuotaRenewal := now.Add(6 * 24 * time.Hour)
++	base := accountQuota{Provider: "codex", CheckedAt: now, Windows: []quotaWindow{{
++		Label: "1w", Scope: "general", DurationSeconds: int((7 * 24 * time.Hour) / time.Second), Remaining: &remaining, ResetsAt: &laterQuotaRenewal,
++	}}}
++	banked := base
++	banked.ResetCredits = &resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{deadline}}
++	quotaWindowWithReset := base
++	quotaWindowWithReset.Windows = []quotaWindow{{
++		Label: "1w", Scope: "general", DurationSeconds: int((7 * 24 * time.Hour) / time.Second), Remaining: &remaining, ResetsAt: &deadline,
++	}}
++	bankedSnapshot := quotaSnapshot{Version: 1, Accounts: map[string]accountQuota{candidate.ID: banked}}
++	renewalSnapshot := quotaSnapshot{Version: 1, Accounts: map[string]accountQuota{candidate.ID: quotaWindowWithReset}}
++	bankedScore, known, _ := quotaScore(candidate, "gpt-6-sol", bankedSnapshot, now)
++	if !known {
++		t.Fatal("banked reset snapshot should be known")
++	}
++	renewalScore, known, _ := quotaScore(candidate, "gpt-6-sol", renewalSnapshot, now)
++	if !known {
++		t.Fatal("quota renewal snapshot should be known")
++	}
++	if math.Abs(bankedScore-renewalScore) > 1e-9 {
++		t.Fatalf("banked reset should use the same urgency as a quota renewal: banked=%v renewal=%v", bankedScore, renewalScore)
++	}
++	if got, ok := bankedResetDeadline(banked.ResetCredits, now); !ok || !got.Equal(deadline) {
++		t.Fatalf("got banked deadline %v (%v), want %v", got, ok, deadline)
++	}
++	far := &resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{now.Add(48*time.Hour + time.Second)}}
++	if _, ok := bankedResetDeadline(far, now); ok {
++		t.Fatal("a reset beyond 48 hours must not trigger near-expiry urgency")
++	}
++	exact := now.Add(48 * time.Hour)
++	if got, ok := bankedResetDeadline(&resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{exact}}, now); !ok || !got.Equal(exact) {
++		t.Fatalf("a reset exactly 48 hours away should trigger urgency: got %v (%v)", got, ok)
++	}
++}
++
++func TestPartlySpentExpiringResetsOutrankFullerDistantRenewal(t *testing.T) {
++	now := time.Now()
++	// Reproduce the five-account pool that exposed the double headroom
++	// penalty. Both low-headroom accounts must lead over the 91% account.
++	for _, banked := range []bool{false, true} {
++		t.Run(fmt.Sprintf("banked=%t", banked), func(t *testing.T) {
++			candidates, snapshot := expiryFixture(now, map[string][2]float64{
++				"low-12": {12, 144}, "low-18": {18, 144},
++				"high-80": {80, 144}, "high-76": {76, 144}, "distant-91": {91, 165},
++			})
++			deadline := now.Add(3 * time.Hour)
++			for id, quota := range snapshot.Accounts {
++				if id == "distant-91" {
++					continue
++				}
++				if banked {
++					quota.ResetCredits = &resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{deadline}}
++				} else {
++					quota.Windows[0].ResetsAt = &deadline
++				}
++				snapshot.Accounts[id] = quota
++			}
++			ordinary := shareOf(candidates, snapshot, now, "distant-91")
++			if ordinary <= 0 || ordinary >= 0.05 {
++				t.Fatalf("distant renewal should keep a small nonzero share, got %.2f%%", ordinary*100)
++			}
++			for _, id := range []string{"low-12", "low-18"} {
++				if share := shareOf(candidates, snapshot, now, id); share <= ordinary || share < 0.10 {
++					t.Fatalf("%s must receive substantial traffic ahead of distant renewal: %.2f%% versus %.2f%%", id, share*100, ordinary*100)
++				}
++			}
++		})
++	}
++}
++
++func TestBankedRenewalDeadlineRequiresFreshAvailableCredit(t *testing.T) {
++	now := time.Now()
++	for _, tc := range []struct {
++		name    string
++		credits *resetCredits
++	}{
++		{"missing", nil},
++		{"redeemed", &resetCredits{CheckedAt: now, AvailableCount: 0, Expirations: []time.Time{now.Add(time.Hour)}}},
++		{"expired", &resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{now}}},
++		{"stale", &resetCredits{CheckedAt: now.Add(-16 * time.Minute), AvailableCount: 1, Expirations: []time.Time{now.Add(time.Hour)}}},
++		{"future observation", &resetCredits{CheckedAt: now.Add(time.Minute), AvailableCount: 1, Expirations: []time.Time{now.Add(time.Hour)}}},
++		{"outside horizon", &resetCredits{CheckedAt: now, AvailableCount: 1, Expirations: []time.Time{now.Add(48*time.Hour + time.Second)}}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if _, ok := bankedResetDeadline(tc.credits, now); ok {
++				t.Fatal("unavailable or unverified reset created a renewal deadline")
++			}
++		})
 +	}
 +}
 +
@@ -1027,7 +1186,7 @@ index 0000000..3d05fd2
 +	quota.Windows[0].ResetsAt = &soon
 +	snapshot.Accounts["work"] = quota
 +	boosted, _, _ := quotaScore(candidates[0], "gpt-6-sol", snapshot, now)
-+	if boosted <= base || boosted > base*maxExpiryBoost {
++	if boosted <= base || boosted > maxExpiryWeight {
 +		t.Fatal("reset urgency must supply a bounded positive boost")
 +	}
 +}
@@ -1062,8 +1221,8 @@ index 0000000..3d05fd2
 +	now := time.Now()
 +	candidates, snapshot := expiryFixture(now, map[string][2]float64{"soon": {51, 22}, "fresh": {90, 158}})
 +	share := shareOf(candidates, snapshot, now, "soon")
-+	if share < 0.52 || share > 0.75 {
-+		t.Fatalf("quota resetting soon should lead moderately, got %.2f%%", share*100)
++	if share < 0.79 || share > 0.84 {
++		t.Fatalf("quota resetting tomorrow should lead while keeping a share for fresh quota, got %.2f%%", share*100)
 +	}
 +}
 +
@@ -1077,8 +1236,8 @@ index 0000000..3d05fd2
 +		"later": {66, 6.7 * 24},
 +	})
 +	share := shareOf(candidates, snapshot, now, "soon")
-+	if share < 0.70 || share > 0.80 {
-+		t.Fatalf("quota resetting within an hour should receive about three quarters of new sessions, got %.2f%%", share*100)
++	if share < 0.92 || share > 0.96 {
++		t.Fatalf("quota resetting within an hour should receive most new sessions, got %.2f%%", share*100)
 +	}
 +}
 +
@@ -1097,9 +1256,9 @@ index 0000000..3d05fd2
 +
 +func TestExpiryPressureCannotReviveDrainingAccountOrComeFromShortWindows(t *testing.T) {
 +	now := time.Now()
-+	candidates, snapshot := expiryFixture(now, map[string][2]float64{"nearly-empty": {6, 1}, "healthy": {80, 150}})
-+	if share := shareOf(candidates, snapshot, now, "nearly-empty"); share > 0.05 {
-+		t.Fatalf("expiry pressure overrode low headroom: %.2f%%", share*100)
++	candidates, snapshot := expiryFixture(now, map[string][2]float64{"reserved": {3, 1}, "healthy": {80, 150}})
++	if share := shareOf(candidates, snapshot, now, "reserved"); share != 0 {
++		t.Fatalf("expiry pressure overrode the admission reserve: %.2f%%", share*100)
 +	}
 +	remaining, soon := 95.0, now.Add(10*time.Minute)
 +	short := quotaSnapshot{Version: 1, Accounts: map[string]accountQuota{"a": {Provider: "codex", CheckedAt: now, Windows: []quotaWindow{

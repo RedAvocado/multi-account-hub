@@ -88,6 +88,18 @@ details[open] summary { margin-bottom: 12px; }
 
 /* Usage */
 .provider-usage + .provider-usage { margin-top: 18px; }
+.people-usage { margin: 18px 0 22px; }
+.people-usage-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 9px; }
+.people-usage-heading h3 { margin: 0; }
+.people-usage-heading p { margin: 0; }
+.people-usage-list { display: grid; gap: 8px; }
+.person-usage-card { background: var(--well); border-radius: 12px; padding: 12px 14px; display: grid; grid-template-columns: minmax(130px, .6fr) minmax(300px, 1.4fr); gap: 14px; align-items: center; }
+.person-usage-identity { min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.person-usage-identity strong { font-size: 13px; }
+.person-usage-windows { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.person-usage-window { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.person-usage-requests { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.person-usage-bytes { color: var(--muted); font-size: 10px; white-space: nowrap; }
 .provider-heading { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
 .provider-heading h3 { margin: 0; }
 .provider-count { color: var(--muted); background: var(--raised); border-radius: 999px; padding: 0 8px; font-size: 12px; line-height: 20px; }
@@ -98,6 +110,8 @@ details[open] summary { margin-bottom: 12px; }
 .usage-identity .usage-email { color: var(--muted); font-size: 12px; margin: -2px 0 8px; overflow-wrap: anywhere; }
 .usage-details { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 12px; }
 .plan-pill { color: #bfdbfe; background: rgba(37, 99, 235, .22); border-radius: 999px; padding: 2px 9px; font-weight: 500; }
+.plan-renewal { color: var(--soft); white-space: nowrap; }
+.plan-renewal.unavailable { color: var(--muted); }
 .usage-metrics { min-width: 0; }
 .usage-row { display: flex; gap: 10px; align-items: center; min-height: 26px; font-size: 12px; }
 .usage-period { min-width: 30px; color: var(--muted); font-weight: 500; }
@@ -159,5 +173,8 @@ details[open] summary { margin-bottom: 12px; }
   h1 { font-size: 24px; }
   .fields { grid-template-columns: 1fr; }
   .usage-card { grid-template-columns: 1fr; gap: 10px; }
+  .person-usage-card { grid-template-columns: 1fr; gap: 9px; }
+  .people-usage-heading { display: block; }
+  .people-usage-heading p { margin-top: 2px; }
   .usage-row { gap: 8px; } .usage-reset { font-size: 11px; }
 }

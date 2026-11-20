@@ -69,7 +69,11 @@ document.querySelector('#logout').addEventListener('click', async event => {
 
 const usageList = document.querySelector('#usage-list');
 const refreshUsage = document.querySelector('#usage-refresh');
+const peopleUsage = document.querySelector('#people-usage');
 if (usageList && refreshUsage) {
+  // Update the live page copy too, without requiring a portal restart.
+  const usageDescription = document.querySelector('#usage .lead');
+  if (usageDescription) usageDescription.textContent = 'Account limits, plan renewals, and member activity refresh every 30 seconds.';
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -91,6 +95,46 @@ if (usageList && refreshUsage) {
       ...(midnight ? {timeZone: 'UTC'} : {})}).format(parsed);
   };
   const number = value => new Intl.NumberFormat(undefined, {maximumFractionDigits: 0}).format(value);
+  const bytes = value => {
+    if (!Number.isFinite(value) || value <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let index = 0, amount = value;
+    while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++; }
+    return `${amount >= 10 || index === 0 ? amount.toFixed(0) : amount.toFixed(1)} ${units[index]}`;
+  };
+  const activityWindow = (item, label) => {
+    const window = item?.windows?.[label] || {};
+    const requests = Number.isSafeInteger(window.requests) ? window.requests : 0;
+    const sent = bytes(Number.isSafeInteger(window.requestBytes) ? window.requestBytes : 0);
+    const received = bytes(Number.isSafeInteger(window.responseBytes) ? window.responseBytes : 0);
+    const line = element('div', undefined, 'person-usage-window');
+    line.append(element('span', label === 'tenMinutes' ? '10 min' : label === 'day' ? '24 hours' : '1 week', 'usage-period'));
+    line.append(element('strong', `${number(requests)} ${requests === 1 ? 'request' : 'requests'}`, 'person-usage-requests'));
+    line.append(element('span', `${sent} sent · ${received} received`, 'person-usage-bytes'));
+    return line;
+  };
+  function renderPeople(people) {
+    if (!peopleUsage) return;
+    peopleUsage.replaceChildren();
+    if (!Array.isArray(people) || !people.length) return;
+    const heading = element('div', undefined, 'people-usage-heading');
+    heading.append(element('h3', people.length === 1 ? 'Your activity' : 'Member activity'));
+    heading.append(element('p', 'Model requests through the hub. History is retained for 90 days.', 'note'));
+    peopleUsage.append(heading);
+    const list = element('div', undefined, 'people-usage-list');
+    for (const person of people) {
+      const card = element('article', undefined, 'person-usage-card');
+      const identity = element('div', undefined, 'person-usage-identity');
+      identity.append(element('strong', person.name || person.email || 'Member'));
+      if (person.email && person.email !== person.name) identity.append(element('span', person.email, 'usage-email'));
+      card.append(identity);
+      const windows = element('div', undefined, 'person-usage-windows');
+      for (const label of ['tenMinutes', 'day', 'week']) windows.append(activityWindow(person, label));
+      card.append(windows);
+      list.append(card);
+    }
+    peopleUsage.append(list);
+  }
   const grantNames = {promotional_credit: 'promotional'};
   // Credits keep an account usable after its plan quota; the hub spends them
   // only once every plan in the provider section is used up.
@@ -139,6 +183,14 @@ if (usageList && refreshUsage) {
     if (account.displayName) identity.append(element('p', account.email, 'usage-email'));
     const details = element('div', undefined, 'usage-details');
     if (account.plan) details.append(element('span', account.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
+    // Keep the billing date next to the plan so it remains visible even when
+    // an account has no quota windows to render below it.
+    const renewalDate = account.renewsAt && date(account.renewsAt);
+    const renewal = element('span', renewalDate ? `Renews ${renewalDate}` : 'Renewal date unavailable',
+      `plan-renewal${renewalDate ? '' : ' unavailable'}`);
+    renewal.title = renewalDate ? 'Plan renewal date' : 'This provider did not return a renewal date';
+    renewal.setAttribute('aria-label', renewalDate ? `Plan renews ${renewalDate}` : 'Plan renewal date unavailable');
+    details.append(renewal);
     const defaultOrganization = `${account.email}'s organization`;
     if (account.organization && account.organization.toLowerCase() !== defaultOrganization.toLowerCase()) details.append(element('span', account.organization));
     identity.append(details);
@@ -160,7 +212,6 @@ if (usageList && refreshUsage) {
     }
     if (!account.windows.length) metrics.append(element('p', 'Usage is currently unavailable.', 'usage-unavailable'));
     const meta = element('div', undefined, 'usage-meta');
-    if (account.renewsAt && date(account.renewsAt)) meta.append(element('span', `Renews ${date(account.renewsAt)}`));
     if (account.bankedResets !== null) meta.append(element('span', `${account.bankedResets} banked ${account.bankedResets === 1 ? 'reset' : 'resets'}`));
     for (const expiry of account.resetExpirations) if (date(expiry)) meta.append(element('span', `Reset expires ${date(expiry)}`));
     if (meta.childNodes.length) metrics.append(meta);
@@ -194,11 +245,13 @@ if (usageList && refreshUsage) {
     return card;
   }
   async function loadUsage(refresh = false) {
+    if (refreshUsage.disabled) return;
     refreshUsage.disabled = true;
     try {
       const response = await fetch(`/portal/usage${refresh ? '?refresh=1' : ''}`, {credentials: 'same-origin', cache: 'no-store'});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Usage is temporarily unavailable.');
+      renderPeople(data.people);
       usageList.replaceChildren();
       const providers = [['codex', 'Codex'], ['claude', 'Claude']];
       for (const provider of [...new Set(data.accounts.map(account => account.provider))]) {
@@ -221,8 +274,9 @@ if (usageList && refreshUsage) {
   }
   refreshUsage.addEventListener('click', () => loadUsage(true));
   document.addEventListener('hub:accounts-changed', () => loadUsage(true));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadUsage(); });
   loadUsage();
-  setInterval(() => { if (!document.hidden) loadUsage(); }, 60 * 1000);
+  setInterval(() => loadUsage(), 30 * 1000);
 }
 
 const providerForm = document.querySelector('#provider-start-form');

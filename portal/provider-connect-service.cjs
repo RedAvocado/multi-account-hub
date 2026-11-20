@@ -112,7 +112,9 @@ function createProviderConnect({directory,admin,helper=path.join(directory,'clip
     const flow=current(identity);
     if (!flow || flow.provider!=='claude' || flow.status!=='waiting') throw new ConnectError(409,'Start a new Claude sign-in.');
     if (!input || Object.keys(input).join(',')!=='callback' || typeof input.callback!=='string' || input.callback.length>3500) throw new ConnectError(400,'Paste the complete address from your browser.');
-    let callback;try{callback=new URL(input.callback.trim());}catch(_){throw new ConnectError(400,'Paste the complete address from your browser.');}
+    const rawCallback=input.callback.trim();
+    const callbackInput=/^localhost:54545\//i.test(rawCallback)?`http://${rawCallback}`:rawCallback;
+    let callback;try{callback=new URL(callbackInput);}catch(_){throw new ConnectError(400,'Paste the complete address from your browser.');}
     const code=callback.searchParams.get('code');
     if (callback.origin!=='http://localhost:54545' || callback.pathname!=='/callback' || callback.username || callback.password || callback.hash ||
         callback.searchParams.getAll('state').length!==1 || callback.searchParams.getAll('code').length!==1 || callback.searchParams.get('state')!==flow.state ||

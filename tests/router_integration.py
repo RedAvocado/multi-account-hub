@@ -125,6 +125,7 @@ plugins:
           api-keys: ["synthetic-owner"]
           primary: ["id={owner_private_id}"]
 ''')
+            startup_offset = (root / "server.log").stat().st_size
             proc = subprocess.Popen([str(BASE / "cliproxyapi-guarded"), "-config", str(config), "-local-model"],
                                     stdout=log, stderr=log)
             for _ in range(100):
@@ -132,7 +133,11 @@ plugins:
                     raise RuntimeError("synthetic proxy terminated during startup")
                 try:
                     status, body = request(port, "synthetic-admin", "/v1/models")
-                    if status == 200 and b"gpt-6.1-sol" in body:
+                    # The API can serve models before startup finishes loading
+                    # the initial config and starts its file watcher. Wait for
+                    # that boundary before testing live permission changes.
+                    watcher_ready = b"file watcher started for config and auth directory changes" in (root / "server.log").read_bytes()[startup_offset:]
+                    if status == 200 and b"gpt-6.1-sol" in body and watcher_ready:
                         return proc
                 except (OSError, urllib.error.URLError):
                     pass

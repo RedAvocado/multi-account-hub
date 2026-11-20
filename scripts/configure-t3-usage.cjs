@@ -146,6 +146,72 @@ function saveClaudeCompanion(root, connection) {
   }
 }
 
+// Copy entries PERSONAL lacks from an unshared HUB folder. Existing PERSONAL
+// files always win; the whole HUB folder is kept in a private backup anyway.
+function mergeMissing(from, to, result = {copied: [], kept: []}, relative = '', skip = []) {
+  for (const name of fs.readdirSync(from)) {
+    if (skip.includes(name)) continue;
+    const source = path.join(from, name), target = path.join(to, name), shown = path.join(relative, name);
+    const sourceStat = fs.lstatSync(source), targetStat = lstat(target);
+    if (!targetStat) {
+      fs.cpSync(source, target, {recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false, preserveTimestamps: true});
+      result.copied.push(shown);
+    } else if (sourceStat.isDirectory() && targetStat.isDirectory()) {
+      mergeMissing(source, target, result, shown);
+    } else if (!(sourceStat.isFile() && targetStat.isFile() && fs.readFileSync(source).equals(fs.readFileSync(target)))) {
+      result.kept.push(shown);
+    }
+  }
+  return result;
+}
+
+// Split TOML into tables by header line, without evaluating values.
+function configTables(text) {
+  const tables = [];
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      const parts = header[1].match(/"(?:[^"\\]|\\.)*"|'[^']*'|[^.\s]+/g) || [];
+      current = {header: header[1], group: parts.slice(0, 2).join('.'), kind: parts[0], lines: [line]};
+      tables.push(current);
+    } else if (current) current.lines.push(line);
+  }
+  return tables;
+}
+
+// MCP servers and plugin switches an unshared HUB config added, which PERSONAL
+// lacks. Tables naming the private HUB home or holding credentials stay behind.
+function portableConfig(hubText, personalText, codexHome, key) {
+  const present = new Set(configTables(personalText).map(table => table.group));
+  const groups = new Map(), skipped = new Set();
+  for (const table of configTables(hubText)) {
+    if (table.kind === 'model_providers') continue;
+    if (!['mcp_servers', 'plugins'].includes(table.kind) || present.has(table.group)) {
+      if (!present.has(table.group)) skipped.add(table.group);
+      continue;
+    }
+    if (!groups.has(table.group)) groups.set(table.group, []);
+    groups.get(table.group).push(...table.lines);
+  }
+  const added = [];
+  let text = '';
+  for (const [group, lines] of groups) {
+    const body = lines.join('\n').trimEnd();
+    const secretName = /^\s*["']?[A-Za-z0-9_-]*(token|secret|api_key|apikey|password|authorization)[A-Za-z0-9_-]*["']?\s*=/im;
+    if (body.includes(codexHome) || (key && body.includes(key)) || secretName.test(body)) { skipped.add(group); continue; }
+    added.push(group);
+    text += '\n' + body + '\n';
+  }
+  return {added, skipped: [...skipped], text};
+}
+
+function privateBackup(root, label) {
+  const backups = path.join(root, 'backups');
+  fs.mkdirSync(backups, {mode: 0o700, recursive: true});
+  return path.join(fs.mkdtempSync(path.join(backups, 'environment-')), label);
+}
+
 // A plan is validated before enrollment/network/T3 mutations. Applying it
 // revalidates after provider launch arguments are saved, before discovery.
 function environmentPlan(home, origins = HUB_ORIGINS) {
@@ -181,13 +247,13 @@ function environmentPlan(home, origins = HUB_ORIGINS) {
     if (targetStat.uid !== process.getuid() || !(directory ? targetStat.isDirectory() : targetStat.isFile())) {
       throw new SetupError('Unsafe existing HUB path: ' + target);
     }
-    if (name === 'config.toml') continue; // Strict old-config check below.
-    const harmless = directory
-      ? fs.readdirSync(target).every(name => entry.name === 'skills' && name === '.system')
-      : targetStat.size === 0 || (sourceStat && fs.readFileSync(target).equals(fs.readFileSync(source)));
-    if (!harmless) throw new SetupError(target + ' contains custom files. Merge those ' + name + ' settings/files into ' + source + ', then move the old path aside and rerun. Nothing was hidden.');
+    // Custom HUB content (from use before sharing existed) is merged into
+    // PERSONAL when applied: missing entries are added, PERSONAL wins on
+    // conflicts, and the complete HUB original is kept in a private backup.
   }
-  const connection = readConnection(codexHome, {home, origins, minimal: true});
+  // The old HUB config is parsed only for its credential; its other settings
+  // are merged or preserved in the backup by apply().
+  const connection = readConnection(codexHome, {home, origins});
   return {connection, apply() {
     const fresh = environmentPlan(home, origins);
     if (JSON.stringify(fresh.connection) !== JSON.stringify(connection)) throw new SetupError('HUB connection changed during setup; retry.');
@@ -204,16 +270,56 @@ function environmentPlan(home, origins = HUB_ORIGINS) {
       if (lstat(target)?.isSymbolicLink()) continue;
       let backup;
       if (lstat(target)) {
-        const backups = path.join(root, 'backups');
-        fs.mkdirSync(backups, {mode: 0o700, recursive: true});
-        backup = path.join(fs.mkdtempSync(path.join(backups, 'environment-')), provider + '-' + name);
+        mergeIntoPersonal({source, target, directory, provider, name, root, codexHome, key: connection.key});
+        backup = privateBackup(root, provider + '-' + name);
         fs.renameSync(target, backup);
       }
       try { fs.symlinkSync(source, target, directory ? 'dir' : 'file'); }
       catch (error) { if (backup) fs.renameSync(backup, target); throw error; }
-      if (backup) console.log('Previous HUB file/folder preserved at ' + backup);
+      if (backup) console.log('Previous HUB ' + provider + ' ' + name + ' preserved at ' + backup);
     }
   }};
+}
+
+function writeAtomic(file, text) {
+  const mode = fs.statSync(file).mode & 0o777;
+  const temporary = path.join(path.dirname(file), '.' + path.basename(file) + '.hub-merge-' + process.pid);
+  fs.writeFileSync(temporary, text, {mode, flag: 'wx'});
+  try { fs.renameSync(temporary, file); } catch (error) { fs.rmSync(temporary, {force: true}); throw error; }
+}
+
+function mergeIntoPersonal({source, target, directory, provider, name, root, codexHome, key}) {
+  const label = provider === 'claude' ? '~/.claude/' + name : '~/.codex/' + name;
+  if (directory) {
+    // Codex regenerates its built-in .system skills; old copies stay in the backup.
+    const {copied, kept} = mergeMissing(target, source, undefined, '', name === 'skills' ? ['.system'] : []);
+    if (copied.length) console.log(`Added ${copied.length} HUB ${name} item(s) missing from ${label}: ${copied.slice(0, 10).join(', ')}${copied.length > 10 ? ', ...' : ''}`);
+    if (kept.length) console.log(`Kept ${kept.length} existing ${label} item(s) that differ from HUB; HUB copies stay in the backup.`);
+    return;
+  }
+  const personal = fs.readFileSync(source, 'utf8');
+  let next = personal;
+  if (name === 'config.toml') {
+    const merge = portableConfig(fs.readFileSync(target, 'utf8'), personal, codexHome, key);
+    if (merge.added.length) {
+      next = personal.replace(/\n*$/, '\n') + '\n# Added from the earlier HUB Codex config during hub setup.' + merge.text;
+      console.log('Added to ' + label + ': ' + merge.added.join(', '));
+    }
+    if (merge.skipped.length) console.log('HUB-only config not carried over (kept in the backup): ' + merge.skipped.join(', '));
+  } else {
+    const hub = fs.readFileSync(target, 'utf8');
+    if (hub.trim() && !personal.includes(hub.trim())) {
+      next = personal.trim() ? personal.replace(/\n*$/, '\n') + '\n<!-- Added from the earlier HUB Codex ' + name + ' during hub setup. -->\n' + hub : hub;
+      console.log('Added the earlier HUB ' + name + ' to ' + label);
+    }
+  }
+  if (next !== personal) {
+    const backup = privateBackup(root, 'personal-' + provider + '-' + name);
+    fs.copyFileSync(source, backup);
+    fs.chmodSync(backup, 0o600);
+    writeAtomic(source, next);
+    console.log('Previous ' + label + ' preserved at ' + backup);
+  }
 }
 
 function providerName(codexHome) {
@@ -323,7 +429,7 @@ async function syncProviders(client, options) {
     codexBinary: findCodexBinary(before.settings, options.home)});
   for (const item of plan.filter(item => item.changed)) {
     // Re-read settings so a change made in T3 while discovery ran is retained.
-    const current = await client.request('server.getSettings');
+    const current = (await client.request('server.getConfig')).settings;
     const fresh = providerPlan(current, {...options, catalog: before.providers,
       codexBinary: findCodexBinary(current, options.home)}).find(provider => provider.id === item.id);
     if (!fresh) throw new SetupError('Hub provider settings changed during setup; rerun to finish model sync.');
@@ -393,7 +499,11 @@ function localT3(args) {
     throw new SetupError('Expected a local T3 server.');
   }
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[-a-zA-Z0-9.]*)$/.test(runtime.serverVersion)) throw new SetupError('Unknown T3 runtime version.');
-  const t3 = option(args, '--t3') || path.join(base, 'runtime/versions', runtime.serverVersion, 't3');
+  // The desktop app installs its CLI wrapper at ~/.t3/bin/t3 instead of a versioned runtime.
+  const candidates = [path.join(base, 'runtime/versions', runtime.serverVersion, 't3'), path.join(base, 'bin/t3')];
+  const t3 = option(args, '--t3') || candidates.find(candidate => {
+    try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch (_) { return false; }
+  }) || candidates[0];
   fs.accessSync(t3, fs.constants.X_OK);
   return {origin, t3};
 }

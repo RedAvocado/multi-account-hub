@@ -14,6 +14,7 @@ const {createDevices, clientIp} = require('./portal/device-service.cjs');
 const {createAdministration} = require('./portal/admin-service.cjs');
 const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
+const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 
@@ -33,6 +34,7 @@ const perDeviceLimit = 1024;
 const globalLimit = 8192;
 const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
+const activity = createActivityUsage({directory});
 // Burn rates come from the monitor's private usage history (read-only here).
 const clientUsage = createClientUsage({usage: createUsage({
   admin: createAdministration({directory, authDir}), authDir, history: createUsageHistory({directory}),
@@ -59,18 +61,30 @@ function forwardPortal(req, res) {
     503, 'Sign-in temporarily unavailable');
 }
 
-function forwardHttp(req, res, options, errorStatus = 502, errorBody = '') {
+function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone) {
+  const started = Date.now();
+  let requestBytes = 0, responseBytes = 0, statusCode = null, finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    try { onDone?.({statusCode, requestBytes, responseBytes, durationMs: Math.max(0, Date.now() - started)}); } catch (_) {}
+  };
+  if (onDone) req.on('data', chunk => { requestBytes += chunk.length; });
   const upstream = http.request(options, reply => {
     if (res.destroyed) { reply.destroy(); return; }
+    statusCode = reply.statusCode || 502;
     // pipe() does not propagate a truncated source response. Close the caller
     // as incomplete so it can recover, rather than hanging or accepting a
     // partial model response as a successful completion.
-    reply.on('error', () => res.destroy());
-    reply.on('aborted', () => res.destroy());
+    reply.on('data', chunk => { responseBytes += chunk.length; });
+    reply.on('error', () => { finish(); res.destroy(); });
+    reply.on('aborted', () => { finish(); res.destroy(); });
+    reply.on('end', finish);
     res.writeHead(reply.statusCode || 502, reply.headers);
     reply.pipe(res);
   });
   upstream.on('error', () => {
+    finish();
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
     res.writeHead(errorStatus);
@@ -79,7 +93,8 @@ function forwardHttp(req, res, options, errorStatus = 502, errorBody = '') {
   req.on('aborted', () => upstream.destroy());
   req.on('error', () => upstream.destroy());
   res.on('error', () => upstream.destroy());
-  res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
+  res.on('finish', finish);
+  res.on('close', () => { finish(); if (!res.writableEnded) upstream.destroy(); });
   req.pipe(upstream);
 }
 
@@ -163,6 +178,11 @@ function backendHeaders(req, upgrade, authorization) {
   return headers;
 }
 
+function tracksActivity(req) {
+  return req.method === 'POST' && ['/v1/responses', '/v1/responses/compact',
+    '/v1/messages', '/v1/messages/count_tokens'].includes(req.url);
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && (req.url === '/setup-codex-hub.sh' || req.url === '/setup-google-hub.sh' || req.url === '/setup-provider-hub.sh' || req.url === '/setup-hub-usage.cjs')) {
     try {
@@ -199,7 +219,8 @@ const server = http.createServer((req, res) => {
     return;
   }
   forwardHttp(req, res, {host: '127.0.0.1', port: backendPort, path: req.url,
-    method: req.method, headers: backendHeaders(req, false, key.authorization)});
+    method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '',
+    tracksActivity(req) ? activity.begin(key.identity) : undefined);
 });
 
 server.on('upgrade', (req, client, clientHead) => {
@@ -213,6 +234,8 @@ server.on('upgrade', (req, client, clientHead) => {
   const release = reserve(key.id);
   if (!release) { client.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
   client.on('close', release);
+  const finishActivity = activity.begin(key.identity);
+  client.once('close', () => finishActivity());
   const upstream = http.request({host: '127.0.0.1', port: backendPort, path: req.url,
     method: 'GET', headers: backendHeaders(req, true, key.authorization)});
   // Read while the upgrade is pending so a disconnected caller is detected.
