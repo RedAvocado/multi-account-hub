@@ -208,9 +208,12 @@ like Claude. Ownership, sharing and per-member routing work the same way.
 
 Google accounts also offer Claude and GPT models. `oauth.excluded-models` in
 `guarded-config.yaml` hides those, so Claude and Codex requests stay on
-Claude and Codex accounts. The hub cannot read Gemini or Grok quota: their
-accounts show as connected without usage bars, aren't in T3's usage panel,
-and new sessions spread evenly across them. After connecting the first
+Claude and Codex accounts. The hub reads Gemini quota from Google like
+Codex and Claude quota: Gemini accounts show 5-hour (and, where Google
+reports one, weekly) usage bars on the website and in T3's usage panel, and
+new Gemini sessions favor accounts with more quota left. The hub cannot read
+Grok quota: Grok accounts show as connected without usage bars, aren't in
+T3's usage panel, and new sessions spread evenly across them. After connecting the first
 account of either kind, rerun setup on each computer. Gemini models appear
 under a separate **HUB Gemini** provider in T3, which runs Google's
 Antigravity CLI; Grok models appear under **HUB Codex**.

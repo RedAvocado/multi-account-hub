@@ -19,9 +19,17 @@ const CLAUDE_MAX_AGE = 90 * 1000;
 const COOLDOWN_FLOOR = 60 * 1000;
 const COOLDOWN_MAX = 15 * 60 * 1000;
 // Providers whose remaining quota the hub can read. Other connected providers
-// (Gemini through Google, Grok through xAI) are listed without quota, and the
-// router weighs them evenly instead of by remaining quota.
-const QUOTA_PROVIDERS = new Set(['codex', 'claude']);
+// (Grok through xAI) are listed without quota, and the router weighs them
+// evenly instead of by remaining quota.
+const QUOTA_PROVIDERS = new Set(['codex', 'claude', 'antigravity']);
+// Google (Antigravity) accounts: the proxy sends requests to the daily
+// endpoint first and production as a fallback, so quota is read from both.
+const GOOGLE_ENDPOINTS = ['https://daily-cloudcode-pa.googleapis.com', 'https://cloudcode-pa.googleapis.com'];
+// Google returns the Gemini group (gemini-5h and gemini-weekly) in the quota
+// summary only to a versioned Antigravity CLI User-Agent (1.5.13 or later);
+// other clients receive just the Claude and GPT group.
+const GOOGLE_USER_AGENT = 'antigravity/cli/1.5.15 darwin/arm64';
+const GOOGLE_WINDOWS = {'5h': ['5h', 18000], weekly: ['1w', 604800]};
 const NOT_REPORTED = {value: null, checkedAt: null, failed: false};
 
 // The management API is local only. Neither its credential nor the upstream
@@ -147,6 +155,91 @@ function parseClaude(body, {precise = false} = {}) {
   return {plan: null, windows, bankedResets: null, resetExpirations: [], renewsAt: null, credits: parseClaudeCredits(body)};
 }
 
+// Gemini quota from Google. Accounts on newer tiers report Gemini buckets in
+// retrieveUserQuotaSummary (5-hour and weekly); others report one pool shared
+// by every Gemini model in fetchAvailableModels. Claude and GPT buckets on
+// Google accounts are not served by the hub, so they are ignored.
+function googleFraction(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+function googleWindow(label, seconds, fraction, resetTime, at) {
+  // A full, unused rolling window reports "now + window" as its reset.
+  const resetsAt = timestamp(resetTime);
+  const rolling = fraction === 1 && resetsAt && Math.abs(Date.parse(resetsAt) - at - seconds * 1000) <= 60000;
+  return {label, remaining: fraction * 100, resetsAt: rolling ? null : resetsAt, scope: 'general', durationSeconds: seconds};
+}
+function parseGoogleSummary(body, at) {
+  const windows = [];
+  const groups = Array.isArray(body?.groups) ? body.groups.slice(0, 50) : [];
+  for (const group of groups) {
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets.slice(0, 50) : []) {
+      const kind = GOOGLE_WINDOWS[bucket?.window];
+      const fraction = googleFraction(bucket?.remainingFraction);
+      if (bucket?.disabled || !kind || fraction === null || typeof bucket.bucketId !== 'string' || !bucket.bucketId.startsWith('gemini-')) continue;
+      windows.push(googleWindow(kind[0], kind[1], fraction, bucket.resetTime, at));
+    }
+  }
+  return windows;
+}
+function parseGoogleModels(body, at) {
+  const windows = [];
+  const models = body?.models && typeof body.models === 'object' ? Object.entries(body.models).slice(0, 500) : [];
+  for (const [id, model] of models) {
+    if (!/^gemini-\d/.test(id) || (model?.modelProvider && model.modelProvider !== 'MODEL_PROVIDER_GOOGLE')) continue;
+    for (const [field, label, seconds] of [['quotaInfo', '5h', 18000], ['weeklyQuotaInfo', '1w', 604800]]) {
+      const fraction = googleFraction(model?.[field]?.remainingFraction);
+      if (fraction === null) continue;
+      // The shared pool does not state its length; it is a 5-hour window when
+      // its reset falls within five hours. Otherwise keep it unlabeled.
+      const reset = Date.parse(model[field].resetTime);
+      const known = label === '1w' || !Number.isFinite(reset) || reset - at <= seconds * 1000 + 300000;
+      windows.push(known ? googleWindow(label, seconds, fraction, model[field].resetTime, at)
+        : {label: 'Gemini', remaining: fraction * 100, resetsAt: timestamp(model[field].resetTime), scope: 'gemini', durationSeconds: null});
+    }
+  }
+  return windows;
+}
+// Keep the most-used reading of each window across models and endpoints.
+function mergeGoogleWindows(windows) {
+  const byLabel = new Map();
+  for (const window of windows) {
+    const previous = byLabel.get(window.label);
+    if (!previous || window.remaining < previous.remaining ||
+        (window.remaining === previous.remaining && window.resetsAt && !previous.resetsAt)) byLabel.set(window.label, window);
+  }
+  const order = ['5h', '1w', 'Gemini'];
+  return [...byLabel.values()].sort((left, right) => order.indexOf(left.label) - order.indexOf(right.label));
+}
+function parseGoogle(bodies, at) {
+  const summary = mergeGoogleWindows(bodies.summaries.flatMap(body => parseGoogleSummary(body, at)));
+  const windows = summary.length ? summary : mergeGoogleWindows(bodies.models.flatMap(body => parseGoogleModels(body, at)));
+  return {plan: null, windows, bankedResets: null, resetExpirations: [], renewsAt: null, credits: null};
+}
+// loadCodeAssist names the paid Google AI plan and, when the account holds
+// Google AI credits, lists them on the paid tier. Google has no banked resets.
+// AI credits are spent only when a request opts in, which the hub's proxy does
+// not do, so they are reported but never counted as a routing fallback.
+function parseGoogleAccount(body) {
+  const tier = body?.paidTier && typeof body.paidTier === 'object' ? body.paidTier : null;
+  const name = typeof tier?.name === 'string' ? tier.name.trim() : '';
+  const plan = /^[\p{L}\p{N} .+&()–—-]{1,40}$/u.test(name) ? name : null;
+  const amount = value => {
+    const number = typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : value;
+    return Number.isSafeInteger(number) && number >= 0 ? number : null;
+  };
+  const entries = Array.isArray(tier?.availableCredits) ? tier.availableCredits.slice(0, 20) : null;
+  let credits = null;
+  if (entries) {
+    const amounts = entries.map(entry => amount(entry?.creditAmount)).filter(value => value !== null);
+    const minimums = entries.map(entry => amount(entry?.minimumCreditAmountForUsage)).filter(value => value !== null);
+    if (amounts.length) {
+      credits = {balance: amounts.reduce((sum, value) => sum + value, 0), unlimited: false, usable: false, grants: [],
+        minimumForUse: minimums.length ? Math.max(...minimums) : null, kind: 'google-ai'};
+    }
+  }
+  return {plan, credits};
+}
+
 function claudePlan(profile) {
   const organization = profile?.organization;
   const type = organization?.organization_type;
@@ -194,6 +287,8 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
   const creditCache = new Map();
   const grantCache = new Map();
   const claudeProfiles = new Map();
+  const googleProfiles = new Map();
+  const googleProjects = new Map();
   const pending = new Map();
   const generations = new Map();
   const usageKey = account => JSON.stringify([account.id, account.provider, account.email, account.personal]);
@@ -307,8 +402,9 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       throw new ResetError(403, 'Reset access is disabled for this member.');
     }
   }
-  async function upstream(index, url, header) {
-    const result = await management('api-call', {auth_index: index, method: 'GET', url, header});
+  async function upstream(index, url, header, data) {
+    const result = await management('api-call', {auth_index: index, method: data === undefined ? 'GET' : 'POST', url, header,
+      ...(data === undefined ? {} : {data: JSON.stringify(data)})});
     if (!Number.isInteger(result.status_code) || result.status_code < 200 || result.status_code >= 300) {
       const error = new Error('provider unavailable');
       const headers = result?.header && typeof result.header === 'object' ? result.header : {};
@@ -342,7 +438,19 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       header['ChatGPT-Account-ID'] = record.account_id;
       header['User-Agent'] = 'codex-tui/0.149.1';
     }
-    return {account, index, header};
+    let project;
+    if (account.provider === 'antigravity') {
+      if (path.basename(account.id) !== account.id) throw new Error('invalid account');
+      const authFile = path.join(authDir, account.id);
+      if (!fs.lstatSync(authFile).isFile()) throw new Error('invalid account');
+      const record = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+      if (record.type !== 'antigravity' || record.email?.toLowerCase() !== account.email) throw new Error('invalid account');
+      // A sign-in can be saved without its project; usage then looks it up.
+      project = /^[A-Za-z0-9._:-]{1,128}$/.test(record.project_id || '') ? record.project_id : null;
+      header['Content-Type'] = 'application/json';
+      header['User-Agent'] = GOOGLE_USER_AGENT;
+    }
+    return {account, index, header, project};
   }
   async function resolveCodexAccount(identity, id) {
     const matches = (await authorized(identity)).filter(a => accountId(a) === id && a.provider === 'codex');
@@ -504,6 +612,48 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       }
       return {value: result, checkedAt};
     }
+    if (account.provider === 'antigravity') {
+      const context = accountContext(account, files);
+      const {index, header} = context;
+      let project = context.project || googleProjects.get(usageKey(account));
+      if (!project) {
+        // Google assigns each account's quota project; ask for it once.
+        const body = await upstream(index, `${GOOGLE_ENDPOINTS[0]}/v1internal:loadCodeAssist`, header,
+          {metadata: {ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI'}});
+        const assigned = body?.cloudaicompanionProject;
+        project = typeof assigned === 'string' ? assigned : assigned?.id;
+        if (typeof project !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(project)) throw new Error('account unavailable');
+        googleProjects.set(usageKey(account), project);
+      }
+      const bodies = {summaries: [], models: []};
+      const read = async (list, url) => { try { list.push(await upstream(index, url, header, {project})); } catch (_) {} };
+      await Promise.all(GOOGLE_ENDPOINTS.map(endpoint => read(bodies.summaries, `${endpoint}/v1internal:retrieveUserQuotaSummary`)));
+      const checkedAt = now();
+      let result = parseGoogle(bodies, checkedAt);
+      if (!result.windows.length) {
+        await Promise.all(GOOGLE_ENDPOINTS.map(endpoint => read(bodies.models, `${endpoint}/v1internal:fetchAvailableModels`)));
+        result = parseGoogle(bodies, checkedAt);
+      }
+      if (!result.windows.length) throw new Error('no usage data');
+      if (!details) return {value: result, checkedAt};
+      // Plan and AI credits change rarely; read them on the profile cadence.
+      const profileKey = usageKey(account), previousProfile = googleProfiles.get(profileKey);
+      if (previousProfile && now() - previousProfile.attemptedAt < (previousProfile.failed ? RETRY_DELAY : CLAUDE_PROFILE_MAX_AGE)) {
+        Object.assign(result, {plan: previousProfile.plan, credits: previousProfile.credits});
+        return {value: result, checkedAt};
+      }
+      try {
+        const body = await upstream(index, `${GOOGLE_ENDPOINTS[0]}/v1internal:loadCodeAssist`, header,
+          {cloudaicompanionProject: project, metadata: {ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI'}});
+        const profile = parseGoogleAccount(body);
+        Object.assign(result, profile);
+        googleProfiles.set(profileKey, {...profile, attemptedAt: now(), failed: false});
+      } catch (_) {
+        Object.assign(result, {plan: previousProfile?.plan || null, credits: previousProfile?.credits || null});
+        googleProfiles.set(profileKey, {plan: result.plan, credits: result.credits, attemptedAt: now(), failed: true});
+      }
+      return {value: result, checkedAt};
+    }
     throw new Error('unsupported provider');
   }
   async function accountUsage(account, filesPromise, refresh) {
@@ -653,8 +803,9 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       if (JSON.parse(key)[0] !== id) continue;
       cache.delete(key); creditCache.delete(key); grantCache.delete(key); generations.set(key, (generations.get(key) || 0) + 1);
     }
+    for (const store of [googleProfiles, googleProjects]) for (const key of store.keys()) if (JSON.parse(key)[0] === id) store.delete(key);
   }
   return {getForUser, listForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
 }
 
-module.exports = {createUsage, parseCodex, parseClaude, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};
+module.exports = {createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};

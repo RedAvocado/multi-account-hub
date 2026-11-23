@@ -6,6 +6,12 @@ const ROOT = '/usage/v0/management/';
 const CODEX_USAGE = 'https://chatgpt.com/backend-api/wham/usage';
 const CLAUDE_USAGE = 'https://api.anthropic.com/api/oauth/usage';
 const CLAUDE_RATE_LIMIT_GRACE = 5 * 60 * 1000;
+// T3 reads Google (Antigravity) accounts through Google's quota summary.
+const GOOGLE_USAGE = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+const USAGE_URLS = {codex: CODEX_USAGE, claude: CLAUDE_USAGE, antigravity: GOOGLE_USAGE};
+// T3 requires a project to ask for Google quota. The hub never reveals the
+// account's real project; it answers from its own sanitized reading.
+const GOOGLE_PROJECT = 'hub';
 const {CREDIT_URL, ResetError} = require('./reset-credit-service.cjs');
 
 function usageEndpoint(req) {
@@ -40,6 +46,15 @@ function readBody(req) {
 
 function providerBody(account) {
   const epoch = value => value ? Math.floor(Date.parse(value) / 1000) : null;
+  if (account.provider === 'antigravity') {
+    const windows = {'5h': '5h', '1w': 'weekly'};
+    return {groups: [{displayName: 'Gemini', buckets: account.windows.map(w => ({
+      bucketId: windows[w.label] ? `gemini-${windows[w.label]}` : 'gemini-quota',
+      ...(windows[w.label] ? {window: windows[w.label]} : {displayName: 'Quota'}),
+      remainingFraction: Math.round(w.remaining * 100) / 10000,
+      ...(w.resetsAt ? {resetTime: w.resetsAt} : {}),
+    }))}]};
+  }
   if (account.provider === 'codex') {
     const durations = {'5h': 18000, '1w': 604800, '1mo': 2592000};
     const windows = account.windows.filter(w => durations[w.label]).map(w => ({
@@ -68,10 +83,10 @@ function createClientUsage({usage, now = Date.now}) {
       let result;
       if (req.url === '/v1/usage') result = await usage.getForUser(identity);
       else if (req.method === 'GET') {
-        // T3 reads quota only for Codex and Claude accounts.
-        result = {files: (await usage.listForUser(identity)).filter(account => ['codex', 'claude'].includes(account.provider)).map(account => ({
+        // T3 reads quota for Codex, Claude, and Google (Gemini) accounts.
+        result = {files: (await usage.listForUser(identity)).filter(account => USAGE_URLS[account.provider]).map(account => ({
           id: account.id, auth_index: account.id, provider: account.provider, email: account.email,
-          disabled: false,
+          disabled: false, ...(account.provider === 'antigravity' ? {project_id: GOOGLE_PROJECT} : {}),
         }))};
       } else {
         let input;
@@ -96,14 +111,21 @@ function createClientUsage({usage, now = Date.now}) {
           } else return json(res, 403, {error: 'Unsupported reset operation.'});
           result = {status_code: 200, body: JSON.stringify(body)};
         } else {
-          if (!input || input.method !== 'GET' || !/^[a-f0-9]{64}$/.test(input.auth_index || '') ||
-              ![CODEX_USAGE, CLAUDE_USAGE].includes(input.url) || input.data !== undefined || input.body !== undefined ||
-              Object.keys(input).some(key => !['auth_index', 'method', 'url', 'header'].includes(key))) {
+          // Google quota is a POST naming a project; every other read is a GET.
+          const google = input?.url === GOOGLE_USAGE;
+          let googleData;
+          try { googleData = google && typeof input.data === 'string' && input.data.length <= 512 ? JSON.parse(input.data) : undefined; }
+          catch (_) { googleData = undefined; }
+          const validGoogle = google && input.method === 'POST' && googleData && Object.keys(googleData).join(',') === 'project' &&
+            googleData.project === GOOGLE_PROJECT;
+          if (!input || !/^[a-f0-9]{64}$/.test(input.auth_index || '') || input.body !== undefined ||
+              !(validGoogle || (input.method === 'GET' && [CODEX_USAGE, CLAUDE_USAGE].includes(input.url) && input.data === undefined)) ||
+              Object.keys(input).some(key => !['auth_index', 'method', 'url', 'header', ...(google ? ['data'] : [])].includes(key))) {
             return json(res, 403, {error: 'Only per-account usage reads are available.'});
           }
           const data = await usage.getForUser(identity, {id: input.auth_index});
           const account = data.accounts.find(a => a.id === input.auth_index);
-          if (!account || (account.provider === 'codex' ? CODEX_USAGE : CLAUDE_USAGE) !== input.url) {
+          if (!account || USAGE_URLS[account.provider] !== input.url) {
             return json(res, 404, {error: 'Account unavailable.'});
           }
           const observedAt = typeof account.checkedAt === 'string' ? Date.parse(account.checkedAt) : NaN;
