@@ -11,15 +11,18 @@ const {createUsageHistory}=require('./usage-history-service.cjs');
 const {createClaudeExtraUsagePolicy}=require('./claude-extra-usage-policy.cjs');
 const {createResetCreditWatcher}=require('./reset-credit-watcher.cjs');
 const {createCreditUsageWatcher}=require('./credit-usage-watcher.cjs');
+const {createPlanChangeWatcher}=require('./plan-change-watcher.cjs');
 process.umask(0o077);
 const directory=path.join(process.env.HOME,'.local/share/cliproxy-hub');
 const authDir=path.join(process.env.HOME,'.cli-proxy-api');
 const hub=loadHubConfig(directory);
 // Alerts link to the website when there is one; otherwise to the admin CLI.
 const monitor=createMonitor({directory,authDir,hubUrl:hub.portal?hub.hubUrl+'/':''});
+const admin=createAdministration({directory,authDir});
 const usage=createUsage({
-  admin:createAdministration({directory,authDir}),authDir,details:false,routingCredits:true,
+  admin,authDir,details:false,routingCredits:true,
 });
+const planUsage=createUsage({admin,authDir,details:true,planSizes:hub.planSizes});
 // Alert once when an account starts spending credits (hub fallback or direct use).
 let creditWatcher;
 try {
@@ -30,6 +33,7 @@ try {
 } catch (_) {console.error('Credit usage watcher could not start; check its private state.');}
 const routingUsage=createRoutingUsage({directory,history:createUsageHistory({directory}),usage,
   onSnapshot:snapshot=>creditWatcher?.observe(snapshot)});
+const planWatcher=createPlanChangeWatcher({directory,usage:planUsage,enqueue:monitor.enqueue,accountLabel:monitor.accountLabel});
 const claudePolicy=createClaudeExtraUsagePolicy({directory,authDir});
 // Keep an optional watcher failure isolated from quota feeds and model traffic.
 let resetWatcher;
@@ -48,6 +52,7 @@ try {
 let stopped=false;
 let quotaTimer;
 let policyTimer;
+let planTimer;
 function scanAndDeliver() {
   if(stopped)return;
   try {monitor.scanDevices();} catch (_) {}
@@ -66,10 +71,16 @@ function billingPolicy() {
     if(!stopped)policyTimer=setTimeout(billingPolicy,60000);
   });
 }
+function plans() {
+  if(stopped)return;
+  void planWatcher.refresh().catch(()=>{}).finally(()=>{
+    if(!stopped)planTimer=setTimeout(plans,planWatcher.checkInterval);
+  });
+}
 function resetDiscovery() {if(!stopped && resetWatcher)void resetWatcher.refresh().catch(()=>{});}
 function resetDeadlines() {if(!stopped && resetWatcher)void resetWatcher.redeemDue().catch(()=>{});}
-scanAndDeliver();health();quotas();billingPolicy();resetDiscovery();resetDeadlines();
+scanAndDeliver();health();quotas();billingPolicy();plans();resetDiscovery();resetDeadlines();
 const scanTimer=setInterval(scanAndDeliver,5000),healthTimer=setInterval(health,60000);
 const resetDiscoveryTimer=setInterval(resetDiscovery,30000),resetDeadlineTimer=setInterval(resetDeadlines,1000);
-function shutdown() {stopped=true;resetWatcher?.stop();clearInterval(resetDiscoveryTimer);clearInterval(resetDeadlineTimer);clearInterval(scanTimer);clearInterval(healthTimer);clearTimeout(quotaTimer);clearTimeout(policyTimer);setTimeout(()=>process.exit(0),1000).unref();}
+function shutdown() {stopped=true;resetWatcher?.stop();clearInterval(resetDiscoveryTimer);clearInterval(resetDeadlineTimer);clearInterval(scanTimer);clearInterval(healthTimer);clearTimeout(quotaTimer);clearTimeout(policyTimer);clearTimeout(planTimer);setTimeout(()=>process.exit(0),1000).unref();}
 process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);

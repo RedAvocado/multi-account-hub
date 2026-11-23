@@ -60,6 +60,28 @@ function portalSettings(raw, origins) {
     googleCredentialsFile: path.resolve(expandHome(credentials))});
 }
 
+// Optional {provider: {planName: size}} overrides for relative plan sizes
+// (Codex Plus / Claude Pro = 1). Plan names match case-insensitively.
+function planSizeSettings(raw) {
+  if (raw === undefined || raw === null) return Object.freeze({});
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('hub.json: planSizes must be an object or omitted');
+  const result = {};
+  for (const [provider, plans] of Object.entries(raw)) {
+    if (!/^[a-z0-9-]{1,30}$/.test(provider) || !plans || typeof plans !== 'object' || Array.isArray(plans)) {
+      throw new Error(`hub.json: planSizes.${provider} must map plan names to sizes`);
+    }
+    result[provider] = {};
+    for (const [plan, size] of Object.entries(plans)) {
+      if (!plan.trim() || plan.length > 40 || typeof size !== 'number' || !Number.isFinite(size) || size <= 0 || size > 1000) {
+        throw new Error(`hub.json: planSizes.${provider}.${plan} must be a positive number`);
+      }
+      result[provider][plan.trim().toLowerCase()] = size;
+    }
+    Object.freeze(result[provider]);
+  }
+  return Object.freeze(result);
+}
+
 function loadHubConfig(directory) {
   let raw;
   try { raw = JSON.parse(fs.readFileSync(path.join(directory, 'hub.json'), 'utf8')); }
@@ -76,6 +98,7 @@ function loadHubConfig(directory) {
     hosts: Object.freeze(origins.map(value => new URL(value).host)),
     portal: portalSettings(raw.portal, origins),
     launchdLabelPrefix: labelPrefix,
+    planSizes: planSizeSettings(raw.planSizes),
   });
 }
 

@@ -356,7 +356,7 @@ function withRoutingArgs(current = '', baseUrl, codexHome) {
 
 function codingModels(document) {
   if (!Array.isArray(document?.data) || document.data.length > 2000) throw new SetupError('Invalid hub model catalog.');
-  const models = {codex: new Set(), claudeAgent: new Set()};
+  const models = {codex: new Set(), gemini: new Set(), claudeAgent: new Set()};
   for (const model of document.data) {
     const id = model?.id;
     if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(id)) {
@@ -367,8 +367,15 @@ function codingModels(document) {
     // helpers. Those are not conversational coding models for the T3 picker.
     if (model.owned_by === 'openai' && /^(gpt-\d|o\d(?:-|$))/.test(id) &&
         !/(image|audio|realtime|transcrib|tts|embedding|moderation|search)/i.test(id)) models.codex.add(id);
+    // Gemini (Google accounts) runs in its own HUB Gemini provider on T3's
+    // Antigravity driver. Grok (xAI accounts) speaks the Responses API through
+    // the hub, so it stays under HUB Codex.
+    if (!/(image|imagine|video|audio|tts|embedding)/i.test(id)) {
+      if (model.owned_by === 'antigravity' && id.startsWith('gemini-')) models.gemini.add(id);
+      if (model.owned_by === 'xai' && id.startsWith('grok-')) models.codex.add(id);
+    }
   }
-  if (!models.codex.size && !models.claudeAgent.size) throw new SetupError('The hub advertised no coding models. Check account access and rerun setup.');
+  if (!models.codex.size && !models.gemini.size && !models.claudeAgent.size) throw new SetupError('The hub advertised no coding models. Check account access and rerun setup.');
   return Object.fromEntries(Object.entries(models).map(([driver, ids]) => [driver, [...ids].sort()]));
 }
 
@@ -377,15 +384,56 @@ function normalizedHome(value, home) {
   return path.resolve(value === '~' ? home : value.startsWith('~/') ? path.join(home, value.slice(2)) : value);
 }
 
-function providerPlan(settings, {home, codexHome, codexBinary, claudeHome, claudeBinary, models, baseUrl = ORIGIN + '/v1', catalog = []}) {
+// HUB Gemini runs Google's Antigravity CLI (T3's Antigravity driver) in Gemini
+// API key mode. The device key is the API key and the hub is the Gemini API
+// endpoint, so requests reach the hub's Google accounts in Gemini's own format.
+const GEMINI_BASE_VARIABLE = 'GOOGLE_GEMINI_BASE_URL';
+const GEMINI_EFFORT = /-(?:minimal|low|medium|high|xhigh|tiered)$/;
+// The CLI sends a model family (gemini-4-neon) and the effort separately.
+function geminiFamily(slug) { return slug.replace(GEMINI_EFFORT, ''); }
+function geminiEnvironment(instance, origin) {
+  const variables = Array.isArray(instance?.environment) ? instance.environment : [];
+  return variables.find(variable => variable?.name === GEMINI_BASE_VARIABLE)?.value === origin;
+}
+function geminiPlan(instances, {gemini, key, origin}) {
+  const current = instances.hub_gemini;
+  // Earlier setup versions created HUB Gemini on the Codex driver (same HUB
+  // home); those convert in place. Anything else named hub_gemini is a conflict.
+  const earlier = current?.driver === 'codex' && current.displayName === 'HUB Gemini';
+  const ours = current?.driver === 'antigravity' && geminiEnvironment(current, origin);
+  if (current && !earlier && !ours) throw new SetupError('hub_gemini already refers to another provider. Resolve that name conflict in T3 before rerunning setup.');
+  if (!current && !gemini.length) return null;
+  const keep = ours ? current : {};
+  const others = (Array.isArray(keep.environment) ? keep.environment : []).filter(variable => variable?.name !== GEMINI_BASE_VARIABLE);
+  const apiKey = ours ? keep.config?.apiKey : undefined;
+  const instance = {...keep, driver: 'antigravity', displayName: keep.displayName || 'HUB Gemini',
+    enabled: ours ? keep.enabled : true,
+    environment: [...others, {name: GEMINI_BASE_VARIABLE, value: origin, sensitive: false}],
+    config: {...(ours ? keep.config : {}), authMethod: 'gemini-api-key', apiKey: key}};
+  // A stored key comes back redacted; rewrite it only when it is missing.
+  const changed = !ours || keep.config?.authMethod !== 'gemini-api-key' || !apiKey;
+  if (!changed) instance.config.apiKey = apiKey;
+  return {id: 'hub_gemini', driver: 'antigravity', key: 'gemini', instance, added: 0,
+    created: !current, converted: earlier, changed};
+}
+
+function providerPlan(settings, {home, codexHome, codexBinary, claudeHome, claudeBinary, models, baseUrl = ORIGIN + '/v1', catalog = [], key}) {
   const instances = settings.providerInstances;
   if (!instances || typeof instances !== 'object' || Array.isArray(instances)) throw new SetupError('T3 did not return provider settings.');
-  const targets = [{id: 'hub_codex', driver: 'codex', name: 'HUB Codex', directory: codexHome, binary: codexBinary}];
-  if (claudeHome && claudeBinary) targets.push({id: 'hub_claude', driver: 'claudeAgent', name: 'HUB Claude', directory: claudeHome, binary: claudeBinary});
+  const gemini = models.gemini || [];
+  const targets = [{id: 'hub_codex', driver: 'codex', key: 'codex', name: 'HUB Codex', directory: codexHome, binary: codexBinary}];
+  if (claudeHome && claudeBinary) targets.push({id: 'hub_claude', driver: 'claudeAgent', key: 'claudeAgent', name: 'HUB Claude', directory: claudeHome, binary: claudeBinary});
   const plan = [];
+  let geminiItem = null;
+  if (gemini.length || instances.hub_gemini) {
+    if (gemini.length && !key) throw new SetupError('Missing hub credential for HUB Gemini.');
+    if (key) geminiItem = geminiPlan(instances, {gemini, key, origin: new URL(baseUrl).origin});
+  }
   for (const target of targets) {
-    const matches = Object.entries(instances).filter(([, instance]) => instance.driver === target.driver &&
-      normalizedHome(instance.config?.homePath, home) === path.resolve(target.directory));
+    const sameHome = instance => instance.driver === target.driver &&
+      normalizedHome(instance.config?.homePath, home) === path.resolve(target.directory);
+    const matches = target.byId ? (instances[target.id] && sameHome(instances[target.id]) ? [[target.id, instances[target.id]]] : [])
+      : Object.entries(instances).filter(([id, instance]) => id !== 'hub_gemini' && sameHome(instance));
     if (!matches.length) {
       if (instances[target.id]) throw new SetupError(`${target.id} already refers to another provider. Resolve that name conflict in T3 before rerunning setup.`);
       if (!target.binary) throw new SetupError(`Install ${target.driver === 'codex' ? 'Codex' : 'Claude'} in T3 Code before rerunning setup.`);
@@ -395,21 +443,35 @@ function providerPlan(settings, {home, codexHome, codexBinary, claudeHome, claud
     for (const [id, instance] of matches) {
       const current = instance.config?.customModels ?? [];
       if (!Array.isArray(current)) throw new SetupError(`Unexpected custom model settings for ${id}; they were preserved.`);
-      const known = new Set(current.map(model => typeof model === 'string' ? model : model.slug));
+      // Gemini models that earlier setup versions added to HUB Codex move to HUB Gemini.
+      const kept = target.key === 'codex' ? current.filter(model => !gemini.includes(typeof model === 'string' ? model : model?.slug)) : current;
+      const known = new Set(kept.map(model => typeof model === 'string' ? model : model.slug));
       for (const model of catalog.find(provider => provider.instanceId === id)?.models || []) known.add(model.slug);
-      const additions = models[target.driver].filter(model => !known.has(model));
+      const additions = (models[target.key] || []).filter(model => !known.has(model));
       if (target.driver === 'codex' && (instance.config?.shadowHomePath?.trim() ||
           instance.environment?.some(variable => variable.name === 'T3CODE_CODEX_LAUNCH_ARGS' && (variable.value?.trim() || variable.valueRedacted)) || process.env.T3CODE_CODEX_LAUNCH_ARGS?.trim())) {
         throw new SetupError('HUB Codex uses shadowHomePath or T3CODE_CODEX_LAUNCH_ARGS, which overrides its home/routing settings. Resolve that conflict before rerunning.');
       }
       const launchArgs = target.driver === 'codex' ? withRoutingArgs(instance.config?.launchArgs, baseUrl, codexHome) : undefined;
-      const next = {...instance, config: {...instance.config, customModels: [...current, ...additions],
+      const next = {...instance, config: {...instance.config, customModels: [...kept, ...additions],
         ...(launchArgs === undefined ? {} : {launchArgs})}};
-      plan.push({id, driver: target.driver, instance: next, added: additions.length,
-        changed: !instances[id] || additions.length > 0 || launchArgs !== undefined && launchArgs !== instance.config?.launchArgs});
+      plan.push({id, driver: target.driver, key: target.key, instance: next, added: additions.length, created: !instances[id],
+        changed: !instances[id] || additions.length > 0 || kept.length !== current.length || launchArgs !== undefined && launchArgs !== instance.config?.launchArgs});
     }
   }
+  if (geminiItem) plan.splice(plan.findIndex(item => item.id === 'hub_codex') + 1, 0, geminiItem);
   return plan;
+}
+
+async function waitForInstall(client, id) {
+  // T3 downloads and verifies Google's Antigravity CLI for this provider.
+  await client.request('provider.install.start', {instanceId: id});
+  for (let attempt = 0; attempt < 120; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const provider = (await client.request('server.getConfig')).providers?.find(item => item.instanceId === id);
+    if (provider?.installed) return;
+  }
+  throw new SetupError('HUB Gemini needs attention in T3 Settings > Providers: the Antigravity CLI did not finish installing. Install it there, then rerun setup.');
 }
 
 function findCodexBinary(settings, home) {
@@ -439,20 +501,41 @@ async function syncProviders(client, options) {
     }});
   }
   options.beforeRefresh?.();
-  const result = await client.request('server.refreshProviders', {fresh: true, refreshModels: true});
+  let result = await client.request('server.refreshProviders', {fresh: true, refreshModels: true});
+  const gemini = plan.find(item => item.driver === 'antigravity');
+  const geminiProvider = result.providers?.find(provider => provider.instanceId === gemini?.id);
+  if (gemini && geminiProvider && geminiProvider.enabled !== false && !geminiProvider.installed) {
+    console.log('Installing the Antigravity CLI for HUB Gemini in T3...');
+    await waitForInstall(client, gemini.id);
+    result = await client.request('server.refreshProviders', {fresh: true, refreshModels: true});
+  }
   for (const item of plan) {
     const provider = result.providers?.find(provider => provider.instanceId === item.id);
-    const expected = options.models[item.driver];
     const visible = new Set(provider?.models?.map(model => model.slug) || []);
+    // The Antigravity CLI lists its own models; the hub serves the families
+    // it advertises (for example gemini-4-neon at any effort).
+    const served = new Set(options.models.gemini || []);
+    const expected = item.driver === 'antigravity' ? [...visible].filter(model => served.has(geminiFamily(model))).sort()
+      : options.models[item.key] || [];
     if (provider?.enabled === false) {
       console.log(`${item.instance.displayName || item.id}: models saved; provider remains disabled by your settings.`);
       continue;
     }
-    if (!provider?.installed || provider.status !== 'ready' || expected.some(model => !visible.has(model))) {
+    if (!provider?.installed || provider.status !== 'ready' || expected.some(model => !visible.has(model)) ||
+        (item.driver === 'antigravity' && !expected.length)) {
       throw new SetupError(`${item.instance.displayName || item.id} needs attention in T3 Settings > Providers. Check CLI installation, version, and authentication, then rerun setup. Saved credentials and settings were preserved.`);
     }
+    // Hide models HUB Gemini cannot serve (Antigravity models the hub has no
+    // account for) once, when it is created or converted. Later choices in T3 are kept.
+    const unserved = item.driver === 'antigravity' && (item.created || item.converted) ? [...visible].filter(model => !expected.includes(model)) : [];
+    if (unserved.length) await client.request('server.updateSettings', {patch: {setModelsHidden:
+      unserved.map(model => ({provider: item.id, model, hidden: true}))}});
+    if (item.driver === 'antigravity') {
+      console.log(`${item.instance.displayName || item.id}: ${expected.length} hub coding models registered via Antigravity: ${expected.join(', ')}.`);
+      continue;
+    }
     console.log(`${item.instance.displayName || item.id}: ${expected.length} hub coding models registered (${item.added} added).`);
-    if (!expected.length) console.log(`No ${item.driver === 'codex' ? 'OpenAI' : 'Anthropic'} models are currently advertised for this connection. Connect or request an account, then rerun setup.`);
+    if (!expected.length) console.log(`No ${{codex: 'OpenAI or Grok', gemini: 'Gemini', claudeAgent: 'Anthropic'}[item.key]} models are currently advertised for this connection. Connect or request an account, then rerun setup.`);
   }
 }
 
@@ -565,7 +648,7 @@ async function main(args, dependencies = {}) {
     if (JSON.stringify(readConnection(codexHome, {home})) !== JSON.stringify(connection)) throw new SetupError('HUB connection changed during setup; retry.');
     saveConnection(codexHome, connection);
     if (standardSetup) saveClaudeCompanion(standardRoot, connection);
-    await syncProviders(client, {home, codexHome, models, baseUrl: connection.baseUrl,
+    await syncProviders(client, {home, codexHome, models, baseUrl: connection.baseUrl, key: connection.key,
       ...(standardSetup ? {claudeHome, claudeBinary, beforeRefresh: () => environment.apply()} : {})});
     if (standardSetup) console.log('HUB Codex shares PERSONAL config, skills, plugins, and AGENTS.md. Auth and runtime state remain separate. Start a fresh provider process to load changes; a catalog refresh does not replace running conversations.');
     console.log(`Hub usage configured for ${data.accounts.length} accessible accounts. Fetches on request, cached for 30 seconds.`);

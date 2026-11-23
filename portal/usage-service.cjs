@@ -18,6 +18,11 @@ const SHARED_SUCCESS_INTERVAL = 60 * 1000;
 const CLAUDE_MAX_AGE = 90 * 1000;
 const COOLDOWN_FLOOR = 60 * 1000;
 const COOLDOWN_MAX = 15 * 60 * 1000;
+// Providers whose remaining quota the hub can read. Other connected providers
+// (Gemini through Google, Grok through xAI) are listed without quota, and the
+// router weighs them evenly instead of by remaining quota.
+const QUOTA_PROVIDERS = new Set(['codex', 'claude']);
+const NOT_REPORTED = {value: null, checkedAt: null, failed: false};
 
 // The management API is local only. Neither its credential nor the upstream
 // response is returned to a browser; callers receive sanitized usage fields.
@@ -151,16 +156,40 @@ function claudePlan(profile) {
     return seat ? `Team — ${seat}` : 'Team';
   }
   if (profile?.account?.has_claude_max === true || type === 'claude_max') {
+    // Max 20× became Ultra on 2026-10-30; Max 5× is now just Max.
     const tier = organization?.rate_limit_tier;
-    const multiplier = tier === 'default_claude_max_5x' ? '5×' : tier === 'default_claude_max_20x' ? '20×' : null;
-    return multiplier ? `Max ${multiplier}` : 'Max';
+    if (tier === 'default_claude_max_20x' || (typeof tier === 'string' && /ultra/i.test(tier))) return 'Ultra';
+    return tier === 'default_claude_max_5x' ? 'Max' : 'Max or Ultra';
   }
   return profile?.account?.has_claude_pro === true || type === 'claude_pro' ? 'Pro' : null;
 }
 
+// Relative weekly quota of each plan, where Codex Plus and Claude Pro are 1×.
+// Providers report percentages, not absolute limits, so these follow their
+// published multipliers (checked 2026-11-20) and let the portal weight an
+// overall percentage. hub.json `planSizes` overrides or extends them.
+// - Claude Max is 5× Pro every 5 hours and every week. Ultra (formerly
+//   "Max 20×") is 10× Pro weekly; its "20×" was only the 5-hour allowance.
+// - Claude Team seats: Standard 1.25×, Premium 6.25× Pro. Enterprise bills
+//   usage at API rates, so it has no multiplier.
+// - Codex Business, Enterprise and Edu seats share Plus limits. OpenAI does
+//   not publish a multiplier for Pro ($100/$200/$500), so it stays unknown.
+const DEFAULT_PLAN_SIZES = Object.freeze({
+  codex: Object.freeze({plus: 1, team: 1, business: 1, enterprise: 1, edu: 1}),
+  claude: Object.freeze({'pro': 1, 'max': 5, 'max 5×': 5, 'ultra': 10, 'max 20×': 10,
+    'team — standard': 1.25, 'team — premium': 6.25}),
+});
+function planSize(provider, plan, overrides = {}) {
+  if (typeof plan !== 'string' || !plan) return null;
+  const key = plan.trim().toLowerCase();
+  const size = overrides?.[provider]?.[key] ?? DEFAULT_PLAN_SIZES[provider]?.[key];
+  return typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : null;
+}
+
 const accountId = account => crypto.createHash('sha256').update(JSON.stringify([account.id, account.provider, account.email])).digest('hex');
 
-function createUsage({admin, authDir, management = managementClient(authDir), now = Date.now, details = true, routingCredits = false, history}) {
+function createUsage({admin, authDir, management = managementClient(authDir), now = Date.now, details = true, routingCredits = false, history, planSizes = {}}) {
+  const withPlanSize = entry => ({...entry, planSize: planSize(entry.provider, entry.plan, planSizes)});
   const cache = new Map();
   const creditCache = new Map();
   const grantCache = new Map();
@@ -544,15 +573,17 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       if (!Array.isArray(result.files) || result.files.length > 1000) throw new Error('accounts unavailable');
       return result.files;
     });
-    const values = await Promise.all(accounts.map(account => accountUsage(account, filesPromise, refresh)));
+    const values = await Promise.all(accounts.map(account => QUOTA_PROVIDERS.has(account.provider)
+      ? accountUsage(account, filesPromise, refresh) : NOT_REPORTED));
     const allowedNow = new Map((await authorized(identity)).map(account => [account.id, account]));
     return {accounts: accounts.flatMap((account, index) => {
       const current = allowedNow.get(account.id);
       if (!current || current.email !== account.email || current.provider !== account.provider || current.personal !== account.personal || current.owner !== account.owner) return [];
       const status = values[index];
-      return [{id: accountId(account), provider: account.provider, email: account.email, organization: account.organization, displayName: account.displayName || '',
+      return [withPlanSize({id: accountId(account), provider: account.provider, email: account.email, organization: account.organization, displayName: account.displayName || '',
         ...(status.value || {plan: null, windows: [], bankedResets: null, resetExpirations: [], renewsAt: null}),
         credits: status.value?.credits || null,
+        ...(QUOTA_PROVIDERS.has(account.provider) ? {} : {usageReported: false}),
         ...(account.provider === 'claude' && details ? {plan: claudeProfiles.get(usageKey(account))?.plan ?? status.value?.plan ?? null} : {}),
         windows: (status.value?.windows || []).map(({label,remaining,resetsAt}) => ({label,remaining: Math.round(remaining * 10) / 10,resetsAt})),
         ...(history ? {burnRates: history.get(account.id, account.provider)} : {}),
@@ -564,7 +595,31 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
         stale: status.failed || (status.checkedAt !== null && now() - status.checkedAt >=
           (account.provider === 'claude' ? CLAUDE_MAX_AGE : MAX_AGE)) ||
           (account.provider === 'claude' && (status.value?.windows || []).some(window =>
-            window.resetsAt && Date.parse(window.resetsAt) <= now()))}];
+            window.resetsAt && Date.parse(window.resetsAt) <= now()))})];
+    })};
+  }
+  async function getPlanSnapshot() {
+    const allowed = snapshot => snapshot.accounts.filter(account => !account.disabled &&
+      snapshot.users.some(user => user.enabled && user.editable && user.accounts.includes(account.id) &&
+        (!account.personal || account.owner === user.name)));
+    const accounts = allowed(await admin.snapshot()).filter(account => QUOTA_PROVIDERS.has(account.provider));
+    let files;
+    const filesPromise = () => files ||= Promise.resolve().then(() => management('auth-files')).then(result => {
+      if (!Array.isArray(result.files) || result.files.length > 1000) throw new Error('accounts unavailable');
+      return result.files;
+    });
+    const values = await Promise.all(accounts.map(account => accountUsage(account, filesPromise, true)));
+    const current = new Map(allowed(await admin.snapshot()).map(account => [account.id, account]));
+    return {version: 1, accounts: accounts.flatMap((account, index) => {
+      const after = current.get(account.id), status = values[index];
+      if (!after || after.provider !== account.provider || after.email !== account.email ||
+          after.personal !== account.personal || after.owner !== account.owner || !status.value || !status.checkedAt) return [];
+      const plan = (account.provider === 'claude' && details
+        ? claudeProfiles.get(usageKey(account))?.plan
+        : null) || status.value.plan || null;
+      return plan ? [{id: accountId(account), sourceId: account.id, provider: account.provider,
+        email: account.email, displayName: account.displayName || '', plan,
+        planSize: planSize(account.provider, plan, planSizes), checkedAt: new Date(status.checkedAt).toISOString()}] : [];
     })};
   }
   // Local scheduling data only. Account permissions are still enforced by the
@@ -573,7 +628,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
     const allowed = snapshot => snapshot.accounts.filter(account => !account.disabled &&
       snapshot.users.some(user => user.enabled && user.editable && user.accounts.includes(account.id) &&
         (!account.personal || account.owner === user.name)));
-    const accounts = allowed(await admin.snapshot());
+    const accounts = allowed(await admin.snapshot()).filter(account => QUOTA_PROVIDERS.has(account.provider));
     let files;
     const filesPromise = () => files ||= Promise.resolve().then(() => management('auth-files')).then(result => {
       if (!Array.isArray(result.files) || result.files.length > 1000) throw new Error('accounts unavailable');
@@ -599,7 +654,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       cache.delete(key); creditCache.delete(key); grantCache.delete(key); generations.set(key, (generations.get(key) || 0) + 1);
     }
   }
-  return {getForUser, listForUser, resetCredits, getForRouting, invalidateAccount};
+  return {getForUser, listForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
 }
 
-module.exports = {createUsage, parseCodex, parseClaude, parseCreditGrants, claudePlan, managementClient};
+module.exports = {createUsage, parseCodex, parseClaude, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};

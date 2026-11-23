@@ -19,7 +19,11 @@ test('catalog selects both coding families dynamically and excludes image/audio/
     model('o3'), model('gpt-image-2.5'), model('gpt-4o-audio-preview'), model('gpt-4o-transcribe'),
     model('gpt-4o-mini-tts'), model('codex-auto-review'), model('claude-future-model', 'anthropic'),
     model('claude-fake', 'other'), model('gpt-99-other', 'other') ]});
-  assert.deepEqual(result, {codex: ['gpt-6.1-terra', 'gpt-99-new', 'o3'], claudeAgent: ['claude-future-model']});
+  assert.deepEqual(result, {codex: ['gpt-6.1-terra', 'gpt-99-new', 'o3'], gemini: [], claudeAgent: ['claude-future-model']});
+  assert.deepEqual(codingModels({data: [model('gemini-3.8-flash-high', 'antigravity'), model('gemini-3.1-flash-image', 'antigravity'),
+    model('claude-sonnet-4-6', 'antigravity'), model('gpt-oss-120b-medium', 'antigravity'), model('grok-4.7', 'xai'),
+    model('grok-imagine-video', 'xai'), model('grok-4.7', 'other')]}),
+    {codex: ['grok-4.7'], gemini: ['gemini-3.8-flash-high'], claudeAgent: []});
   assert.throws(() => codingModels({data: []}), /no coding models/);
   assert.throws(() => codingModels({data: [model('bad\nmodel')]}), /Invalid model ID/);
   assert.throws(() => codingModels({}), /Invalid hub model catalog/);
@@ -75,16 +79,27 @@ test('provider ID collision stops before mutation and legacy setup remains Codex
   assert.throws(() => providerPlan({providerInstances: {}}, {...options(), codexBinary: undefined}), /Install Codex/);
 });
 
-function fakeClient(settings, {beforeWrite, brokenDriver} = {}) {
-  const updates = [];
-  let refreshed = false, configReads = 0;
-  return {updates, async request(tag, payload) {
+function fakeClient(settings, {beforeWrite, brokenDriver, builtIn = [], antigravityModels = [], antigravityInstalled = true} = {}) {
+  const updates = [], hidden = [], installs = [];
+  let refreshed = false, configReads = 0, installed = antigravityInstalled;
+  const providers = () => Object.entries(settings.providerInstances).map(([instanceId, instance]) => ({
+    instanceId, installed: instance.driver === 'antigravity' ? installed : instance.driver !== brokenDriver,
+    enabled: instance.enabled, status: 'ready',
+    models: (instance.driver === 'antigravity' ? antigravityModels : [...(instance.driver === 'codex' ? builtIn : []), ...(instance.config.customModels || [])])
+      .map(m => ({slug: typeof m === 'string' ? m : m.slug})),
+  }));
+  return {updates, hidden, installs, async request(tag, payload) {
     // T3 has no server.getSettings; setup re-reads getConfig before each write.
     if (tag === 'server.getConfig') {
       if (configReads++) beforeWrite?.(settings);
-      return {settings: structuredClone(settings), providers: []};
+      return {settings: structuredClone(settings), providers: refreshed ? providers() : []};
     }
+    if (tag === 'provider.install.start') { installs.push(payload.instanceId); installed = true; return {}; }
     if (tag === 'server.updateSettings') {
+      if (payload.patch.setModelsHidden) {
+        hidden.push(...payload.patch.setModelsHidden);
+        return structuredClone(settings);
+      }
       const mutation = payload.providerInstanceMutation;
       assert.deepEqual(payload.patch, {});
       updates.push(mutation);
@@ -95,10 +110,7 @@ function fakeClient(settings, {beforeWrite, brokenDriver} = {}) {
     if (tag === 'server.refreshProviders') {
       assert.deepEqual(payload, {fresh: true, refreshModels: true});
       refreshed = true;
-      return {providers: Object.entries(settings.providerInstances).map(([instanceId, instance]) => ({
-        instanceId, installed: instance.driver !== brokenDriver, enabled: instance.enabled, status: 'ready',
-        models: (instance.config.customModels || []).map(m => ({slug: typeof m === 'string' ? m : m.slug})),
-      }))};
+      return {providers: providers()};
     }
     throw Error('Unexpected RPC: ' + tag);
   }, get refreshed() { return refreshed; }};
@@ -150,4 +162,89 @@ test('home and launch environment overrides are rejected without mutating settin
     assert.throws(() => providerPlan(settings, options()), /overrides its home/);
     assert.deepEqual(settings, original);
   }
+});
+
+const withGemini = {...models, gemini: ['gemini-3-flash', 'gemini-4-neon', 'gemini-4-neon-xhigh', 'gemini-3.8-flash', 'gemini-3.8-flash-high']};
+const deviceKey = 'k'.repeat(43);
+const origin = 'https://hub.example.com';
+const geminiOptions = (home) => ({...options(home), models: withGemini, key: deviceKey, baseUrl: origin + '/v1'});
+
+test('HUB Gemini runs on the Antigravity driver in Gemini API key mode, pointed at the hub', () => {
+  const plan = providerPlan({providerInstances: {}}, geminiOptions());
+  assert.deepEqual(plan.map(x => x.id), ['hub_codex', 'hub_gemini', 'hub_claude']);
+  const [codex, gemini] = plan;
+  assert.deepEqual(gemini.instance, {driver: 'antigravity', displayName: 'HUB Gemini', enabled: true,
+    environment: [{name: 'GOOGLE_GEMINI_BASE_URL', value: origin, sensitive: false}],
+    config: {authMethod: 'gemini-api-key', apiKey: deviceKey}});
+  assert.equal(gemini.created, true);
+  assert.deepEqual(codex.instance.config.customModels, models.codex);
+  // No Gemini accounts: no HUB Gemini is created.
+  assert.equal(providerPlan({providerInstances: {}}, {...options(), key: deviceKey}).some(x => x.id === 'hub_gemini'), false);
+});
+
+test('a Codex-driver HUB Gemini from earlier setup converts; reruns keep the stored key and user settings', () => {
+  const earlier = {driver: 'codex', displayName: 'HUB Gemini', enabled: true,
+    config: {homePath: options().codexHome, customModels: ['gemini-3-flash'], launchArgs: '-c x'}};
+  const settings = {providerInstances: {hub_gemini: earlier, hub_codex: {driver: 'codex', enabled: true,
+    config: {homePath: options().codexHome, customModels: ['my-private-model', 'gemini-3-flash', ...models.codex]}}}};
+  const plan = providerPlan(settings, geminiOptions());
+  const gemini = plan.find(x => x.id === 'hub_gemini');
+  assert.equal(gemini.converted, true);
+  assert.equal(gemini.changed, true);
+  assert.equal(gemini.instance.driver, 'antigravity');
+  assert.equal(gemini.instance.config.homePath, undefined, 'Codex-only settings are dropped');
+  assert.deepEqual(plan.find(x => x.id === 'hub_codex').instance.config.customModels, ['my-private-model', ...models.codex]);
+  for (const item of plan) settings.providerInstances[item.id] = structuredClone(item.instance);
+  // T3 returns the stored key as a secret reference; user edits survive.
+  settings.providerInstances.hub_gemini.config.apiKey = 'secret-reference';
+  settings.providerInstances.hub_gemini.displayName = 'My Gemini';
+  settings.providerInstances.hub_gemini.environment.push({name: 'KEEP', value: 'yes', sensitive: false});
+  const again = providerPlan(settings, geminiOptions());
+  assert.ok(again.every(item => !item.changed));
+  const rerun = again.find(x => x.id === 'hub_gemini').instance;
+  assert.equal(rerun.config.apiKey, 'secret-reference');
+  assert.equal(rerun.displayName, 'My Gemini');
+  assert.ok(rerun.environment.some(variable => variable.name === 'KEEP'));
+  // A missing stored key is rewritten.
+  delete settings.providerInstances.hub_gemini.config.apiKey;
+  assert.equal(providerPlan(settings, geminiOptions()).find(x => x.id === 'hub_gemini').changed, true);
+});
+
+test('an unrelated provider named hub_gemini is a conflict', () => {
+  for (const other of [{driver: 'codex', displayName: 'Mine', config: {}}, {driver: 'antigravity', config: {}},
+    {driver: 'antigravity', environment: [{name: 'GOOGLE_GEMINI_BASE_URL', value: 'https://elsewhere.example'}], config: {}}]) {
+    assert.throws(() => providerPlan({providerInstances: {hub_gemini: other}}, geminiOptions()), /another provider/);
+  }
+});
+
+test('sync installs the Antigravity CLI, registers served Gemini families, and hides the rest once', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-model-test-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const binary = path.join(home, '.local/share/t3-codex/node_modules/.bin/codex');
+  fs.mkdirSync(path.dirname(binary), {recursive: true});
+  fs.writeFileSync(binary, '#!/bin/sh\nexit 0\n', {mode: 0o700});
+  const settings = {providerInstances: {}};
+  const client = fakeClient(settings, {antigravityInstalled: false,
+    antigravityModels: ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.1-pro']});
+  const lines = [];
+  const log = console.log; console.log = line => lines.push(line);
+  try { await syncProviders(client, geminiOptions(home)); } finally { console.log = log; }
+  assert.deepEqual(client.installs, ['hub_gemini']);
+  assert.deepEqual(client.hidden.map(x => [x.provider, x.model, x.hidden]),
+    [['hub_gemini', 'gemini-3.7-flash', true], ['hub_gemini', 'gemini-3.1-pro', true]]);
+  assert.ok(lines.includes('HUB Gemini: 2 hub coding models registered via Antigravity: gemini-3.8-flash, gemini-4-neon.'));
+  const count = client.hidden.length;
+  settings.providerInstances.hub_gemini.config.apiKey = 'secret-reference';
+  console.log = () => {};
+  try { await syncProviders(client, geminiOptions(home)); } finally { console.log = log; }
+  assert.equal(client.hidden.length, count, 'later runs keep the user\'s model visibility');
+  assert.deepEqual(client.installs, ['hub_gemini']);
+});
+
+test('HUB Gemini with no servable model needs attention', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-model-test-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const client = fakeClient({providerInstances: {}}, {antigravityModels: ['gemini-3.1-pro']});
+  await assert.rejects(syncProviders(client, {...geminiOptions(home), claudeHome: undefined, claudeBinary: undefined, codexBinary: '/x'}),
+    /HUB Gemini needs attention/);
 });

@@ -5,14 +5,30 @@ const fs = require('node:fs');
 const {spawn} = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
-const {createUsage, parseCodex, parseClaude, claudePlan} = require('./usage-service.cjs');
+const {createUsage, parseCodex, parseClaude, claudePlan, planSize} = require('./usage-service.cjs');
+
+test('plan sizes are relative to Codex Plus and Claude Pro, unknown plans stay unknown, and overrides win', () => {
+  assert.equal(planSize('codex', 'plus'), 1);
+  assert.equal(planSize('codex', 'business'), 1);
+  assert.equal(planSize('codex', 'pro'), null, 'OpenAI publishes no Pro multiplier');
+  assert.equal(planSize('claude', 'Ultra'), 10, 'Ultra is 10× Pro weekly');
+  assert.equal(planSize('claude', 'Max 20×'), 10, 'the old 20× label was the 5-hour allowance only');
+  assert.equal(planSize('claude', 'Max'), 5);
+  assert.equal(planSize('claude', 'Max or Ultra'), null);
+  assert.equal(planSize('claude', 'Team — Premium'), 6.25);
+  assert.equal(planSize('claude', 'Enterprise'), null);
+  assert.equal(planSize('codex', null), null);
+  assert.equal(planSize('codex', 'pro', {codex: {pro: 10}}), 10);
+  assert.equal(planSize('claude', 'Enterprise', {claude: {enterprise: 3}}), 3);
+});
 
 test('Claude plan names use confirmed multipliers and seat tiers without guessing unknown tiers', () => {
   const max = {account: {has_claude_max: true}, organization: {rate_limit_tier: 'default_claude_max_20x'}};
-  assert.equal(claudePlan(max), 'Max 20×');
-  assert.equal(claudePlan({...max, organization: {rate_limit_tier: 'default_claude_max_5x'}}), 'Max 5×');
+  assert.equal(claudePlan(max), 'Ultra');
+  assert.equal(claudePlan({...max, organization: {rate_limit_tier: 'default_claude_ultra'}}), 'Ultra');
+  assert.equal(claudePlan({...max, organization: {rate_limit_tier: 'default_claude_max_5x'}}), 'Max');
   for (const tier of [undefined, 'unknown', 'constructor', '__proto__']) {
-    assert.equal(claudePlan({...max, organization: {rate_limit_tier: tier}}), 'Max');
+    assert.equal(claudePlan({...max, organization: {rate_limit_tier: tier}}), 'Max or Ultra');
   }
   assert.equal(claudePlan({organization: {organization_type: 'claude_team', seat_tier: 'team_standard'}}), 'Team — Standard');
   assert.equal(claudePlan({account: {has_claude_max: true}, organization: {organization_type: 'claude_team', seat_tier: 'team_premium'}}), 'Team — Premium');
@@ -201,7 +217,7 @@ test('shared Claude quota keeps profile details local and writes private state',
   const detailed = createUsage({admin, authDir, management, now: () => now});
   const routing = createUsage({admin, authDir, management, details: false, now: () => now});
   const rich = await detailed.getForUser({name: 'member', email: 'member@example.com'});
-  assert.equal(rich.accounts[0].plan, 'Max 20×');
+  assert.equal(rich.accounts[0].plan, 'Ultra');
   assert.deepEqual(calls, ['https://api.anthropic.com/api/oauth/usage', 'https://api.anthropic.com/api/oauth/profile']);
   const snapshot = await routing.getForRouting();
   assert.equal(snapshot.accounts[account.id].windows[0].remaining, 75);
@@ -214,16 +230,16 @@ test('shared Claude quota keeps profile details local and writes private state',
   assert.equal(fs.statSync(path.join(cacheDirectory, cache)).mode & 0o077, 0, 'shared quota observations are private');
   assert.equal(JSON.parse(fs.readFileSync(path.join(cacheDirectory, cache), 'utf8')).record.value.plan, null);
   now += 31000;
-  assert.equal((await detailed.getForUser({name: 'member', email: 'member@example.com'})).accounts[0].plan, 'Max 20×');
+  assert.equal((await detailed.getForUser({name: 'member', email: 'member@example.com'})).accounts[0].plan, 'Ultra');
   assert.equal(calls.length, 2, 'client refreshes must not repeat optional profile reads');
   now += 30000;
-  assert.equal((await detailed.getForUser({name: 'member', email: 'member@example.com'})).accounts[0].plan, 'Max 20×');
+  assert.equal((await detailed.getForUser({name: 'member', email: 'member@example.com'})).accounts[0].plan, 'Ultra');
   assert.equal(calls.filter(url => url.endsWith('/usage')).length, 2, 'quota refreshes still run once a minute');
   assert.equal(calls.filter(url => url.endsWith('/profile')).length, 1, 'plan metadata is cached independently for fifteen minutes');
   now += 60000; failQuota = true;
   const stale = await detailed.getForUser({name: 'member', email: 'member@example.com'});
   assert.equal(stale.accounts[0].stale, true);
-  assert.equal(stale.accounts[0].plan, 'Max 20×', 'shared quota failures must not erase locally confirmed plan details');
+  assert.equal(stale.accounts[0].plan, 'Ultra', 'shared quota failures must not erase locally confirmed plan details');
 });
 
 test('separate Node processes serialize a Claude quota read through the file lock', async t => {

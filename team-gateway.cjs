@@ -2,8 +2,8 @@
 'use strict';
 
 // Gateway in front of the local proxy. It authenticates each caller with a
-// distinct bearer key, exposes only the Codex and Claude endpoints (plus the
-// optional sign-in website), and streams bytes without storing or logging
+// distinct bearer key, exposes only the Codex, Claude, and Gemini endpoints (plus
+// the optional sign-in website), and streams bytes without storing or logging
 // request/response bodies.
 const http = require('http');
 const fs = require('fs');
@@ -105,7 +105,11 @@ function rejectedResponse(socket, status = 401) {
 
 function validKey(req) {
   try {
-    const authorization = req.headers.authorization || '';
+    // Gemini-format clients (the Antigravity CLI behind T3's HUB Gemini) send
+    // the device key as x-goog-api-key instead of a bearer token.
+    const googleKey = req.headers['x-goog-api-key'];
+    const authorization = req.headers.authorization ||
+      (typeof googleKey === 'string' && geminiEndpoint(req) ? `Bearer ${googleKey}` : '');
     const match = /^Bearer ([A-Za-z0-9_-]{40,128})$/.exec(authorization);
     if (!match) return null;
     const candidate = crypto.createHash('sha256').update(match[1]).digest();
@@ -139,6 +143,16 @@ function validKey(req) {
   }
 }
 
+// Gemini API routes, used only for Gemini models.
+const geminiModelPath = /^\/v1beta\/models\/gemini-[A-Za-z0-9._-]{1,120}:(generateContent|streamGenerateContent|countTokens)$/;
+function geminiEndpoint(req) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (_) { return false; }
+  if (url.origin !== 'http://localhost') return false;
+  return (req.method === 'GET' && url.pathname === '/v1beta/models') ||
+    (req.method === 'POST' && geminiModelPath.test(url.pathname));
+}
+
 function validEndpoint(req, upgrade) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (_) { return false; }
@@ -148,7 +162,8 @@ function validEndpoint(req, upgrade) {
   }
   if (upgrade) return req.method === 'GET' && url.pathname === '/v1/responses';
   return (req.method === 'GET' && url.pathname === '/v1/models') ||
-    (req.method === 'POST' && ['/v1/responses', '/v1/responses/compact', '/v1/messages', '/v1/messages/count_tokens'].includes(url.pathname));
+    (req.method === 'POST' && ['/v1/responses', '/v1/responses/compact', '/v1/messages', '/v1/messages/count_tokens'].includes(url.pathname)) ||
+    geminiEndpoint(req);
 }
 
 function reserve(key) {
@@ -179,8 +194,12 @@ function backendHeaders(req, upgrade, authorization) {
 }
 
 function tracksActivity(req) {
-  return req.method === 'POST' && ['/v1/responses', '/v1/responses/compact',
-    '/v1/messages', '/v1/messages/count_tokens'].includes(req.url);
+  if (req.method !== 'POST') return false;
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    return ['/v1/responses', '/v1/responses/compact',
+      '/v1/messages', '/v1/messages/count_tokens'].includes(url.pathname) || geminiModelPath.test(url.pathname);
+  } catch (_) { return false; }
 }
 
 const server = http.createServer((req, res) => {

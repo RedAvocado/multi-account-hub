@@ -68,7 +68,8 @@ function createClientUsage({usage, now = Date.now}) {
       let result;
       if (req.url === '/v1/usage') result = await usage.getForUser(identity);
       else if (req.method === 'GET') {
-        result = {files: (await usage.listForUser(identity)).map(account => ({
+        // T3 reads quota only for Codex and Claude accounts.
+        result = {files: (await usage.listForUser(identity)).filter(account => ['codex', 'claude'].includes(account.provider)).map(account => ({
           id: account.id, auth_index: account.id, provider: account.provider, email: account.email,
           disabled: false,
         }))};

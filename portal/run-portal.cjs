@@ -54,7 +54,7 @@ const oauth = {
 };
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const admin = createAdministration({directory, authDir});
-const usage = createUsage({admin, authDir, history: createUsageHistory({directory})});
+const usage = createUsage({admin, authDir, history: createUsageHistory({directory}), planSizes: hub.planSizes});
 const activity = createActivityUsage({directory});
 const devices = createDevices({directory});
 const providerConnect = createProviderConnect({directory,admin});

@@ -1,4 +1,7 @@
 'use strict';
+
+const PROVIDER_NAMES = {codex: 'Codex', claude: 'Claude', antigravity: 'Gemini', xai: 'Grok'};
+const providerName = id => PROVIDER_NAMES[id] || id;
 const csrf = document.querySelector('meta[name="hub-csrf"]').content;
 async function post(path, body) {
   const headers = {'X-Hub-CSRF': csrf};
@@ -22,7 +25,7 @@ document.querySelector('#setup').addEventListener('click', async event => {
 My private one-time setup code is: ${result.code}
 It expires in two hours and can be used once. Keep the code and resulting credentials private; do not print or share them.
 
-Keep T3 Code running and ensure Node.js 22 or later is available. Ensure Codex and Claude are installed through T3 Code or their normal installers. Download ${location.origin}/setup-provider-hub.sh to a private temporary directory and run it with the setup code supplied on standard input. The script registers HUB Codex and HUB Claude, syncs their coding models from the hub's current model catalog, and configures per-account usage automatically. Verify both enabled providers are ready and their models appear in T3 Code; report any missing CLI or authentication problem. It links HUB Codex config.toml, skills, plugins, and AGENTS.md to ~/.codex on this computer, and HUB Claude skills to ~/.claude/skills, so common configuration, MCP registrations, plugins, instructions, and future additions stay shared. Keep HUB authentication and runtime state separate. Explicit non-secret T3 startup overrides keep Codex routed through HUB while preserving PERSONAL defaults. If this computer is already connected, it migrates and repairs environment sharing, syncs models, and updates usage without consuming the setup code or replacing credentials. Preserve existing credentials, custom models, model preferences, and custom files. If migration reports custom HUB settings or conflicting links, preserve and resolve them explicitly before rerunning; never silently hide them. If setup fails, report the error; rerunning the same script can finish skills, model, and usage setup without a new code once credentials are saved. After setup, use a fresh provider process/conversation to load changes. A provider catalog refresh does not guarantee an existing cached process reloads its environment; do not restart T3 or active conversations automatically. Rerun setup when new hub models become available.`,
+Keep T3 Code running and ensure Node.js 22 or later is available. Ensure Codex and Claude are installed through T3 Code or their normal installers. Download ${location.origin}/setup-provider-hub.sh to a private temporary directory and run it with the setup code supplied on standard input. The script registers HUB Codex and HUB Claude, plus HUB Gemini when the hub offers Gemini models to this connection, syncs their coding models from the hub's current model catalog, and configures per-account usage automatically. HUB Gemini runs Google's Antigravity CLI through T3's Antigravity driver (setup installs it through T3 when needed), uses the hub as its Gemini API endpoint, lists only the Gemini models the hub can serve, and has no usage bars because the hub cannot read Gemini quota. Verify every enabled HUB provider is ready and its models appear in T3 Code; report any missing CLI or authentication problem. It links HUB Codex config.toml, skills, plugins, and AGENTS.md to ~/.codex on this computer, and HUB Claude skills to ~/.claude/skills, so common configuration, MCP registrations, plugins, instructions, and future additions stay shared. Keep HUB authentication and runtime state separate. Explicit non-secret T3 startup overrides keep Codex routed through HUB while preserving PERSONAL defaults. If this computer is already connected, it migrates and repairs environment sharing, syncs models, and updates usage without consuming the setup code or replacing credentials. Preserve existing credentials, custom models, model preferences, and custom files. If migration reports custom HUB settings or conflicting links, preserve and resolve them explicitly before rerunning; never silently hide them. If setup fails, report the error; rerunning the same script can finish skills, model, and usage setup without a new code once credentials are saved. After setup, use a fresh provider process/conversation to load changes. A provider catalog refresh does not guarantee an existing cached process reloads its environment; do not restart T3 or active conversations automatically. Rerun setup when new hub models become available.`,
       install: t3SetupGuide(location.origin, result.code)};
     document.querySelector('#setup-prompt').textContent = setupPrompts.standard;
     document.querySelector('#result').hidden = false;
@@ -176,6 +179,44 @@ if (usageList && refreshUsage) {
       'Used only after every plan here is used up.';
     return element('p', text, 'provider-credits');
   }
+  const planBase = provider => provider === 'codex' ? 'Plus' : provider === 'claude' ? 'Pro' : 'base plan';
+  const multiple = value => `${Number(value.toFixed(2))}×`;
+  const planSizeLabel = account => account.planSize ? `${multiple(account.planSize)} size` : 'Size unknown';
+  // A large plan at 50% has more quota left than a small one at 50%, so the
+  // overall figure weights each account's remaining percentage by plan size.
+  function overallSummary(accounts) {
+    const withWindows = accounts.filter(account => account.windows.length);
+    if (!withWindows.length) return null;
+    const labels = [...new Set(withWindows.flatMap(account => account.windows.map(item => item.label)))];
+    const block = element('div', undefined, 'provider-overall');
+    const head = element('div', undefined, 'provider-overall-head');
+    const totalSize = withWindows.reduce((sum, account) => sum + (account.planSize || 1), 0);
+    const unknown = withWindows.filter(account => !account.planSize).length;
+    head.append(element('span', 'Overall left · weighted by plan size', 'usage-period'));
+    head.append(element('span', `${multiple(totalSize)} ${planBase(accounts[0].provider)} total` +
+      (unknown ? ` · ${unknown} unknown counted as 1×` : ''), 'provider-overall-total'));
+    block.append(head);
+    for (const label of labels) {
+      const reporting = withWindows.map(account => [account, account.windows.find(item => item.label === label)]).filter(([, item]) => item);
+      const weight = reporting.reduce((sum, [account]) => sum + (account.planSize || 1), 0);
+      const left = reporting.reduce((sum, [account, item]) => sum + item.remaining * (account.planSize || 1), 0);
+      const remaining = Math.round(left / weight * 10) / 10;
+      const row = element('div', undefined, 'usage-row');
+      row.append(element('span', label, 'usage-period'));
+      const bar = element('div', undefined, 'usage-bar');
+      const fill = element('span', undefined, remaining <= 10 ? 'low' : remaining <= 30 ? 'medium' : 'good');
+      fill.style.width = `${remaining}%`;
+      bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-label', `Overall ${label} remaining`);
+      bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100');
+      bar.setAttribute('aria-valuenow', String(remaining));
+      bar.append(fill);
+      row.append(bar, element('strong', `${remaining}%`, `usage-percent ${fill.className}`));
+      row.append(element('span', `≈${multiple(left / 100)} ${planBase(accounts[0].provider)} left` +
+        (reporting.length < withWindows.length ? ` · ${reporting.length} of ${withWindows.length} accounts` : ''), 'usage-reset'));
+      block.append(row);
+    }
+    return block;
+  }
   function accountCard(account) {
     const card = element('article', undefined, 'usage-card');
     const identity = element('div', undefined, 'usage-identity');
@@ -183,6 +224,11 @@ if (usageList && refreshUsage) {
     if (account.displayName) identity.append(element('p', account.email, 'usage-email'));
     const details = element('div', undefined, 'usage-details');
     if (account.plan) details.append(element('span', account.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
+    const size = element('span', planSizeLabel(account), `plan-size${account.planSize ? '' : ' unknown'}`);
+    size.title = account.planSize
+      ? `Relative weekly quota from the provider's published multipliers; ${planBase(account.provider)} = 1×. Used to weight the overall percentage.`
+      : 'Plan size unknown, so the overall percentage counts this account as 1×. Set it under planSizes in hub.json.';
+    details.append(size);
     // Keep the billing date next to the plan so it remains visible even when
     // an account has no quota windows to render below it.
     const renewalDate = account.renewsAt && date(account.renewsAt);
@@ -210,7 +256,8 @@ if (usageList && refreshUsage) {
       if (item.resetsAt && date(item.resetsAt)) row.append(element('span', `Resets ${date(item.resetsAt)}`, 'usage-reset'));
       metrics.append(row);
     }
-    if (!account.windows.length) metrics.append(element('p', 'Usage is currently unavailable.', 'usage-unavailable'));
+    if (!account.windows.length) metrics.append(element('p', account.usageReported === false
+      ? `${providerName(account.provider)} does not report remaining quota to the hub.` : 'Usage is currently unavailable.', 'usage-unavailable'));
     const meta = element('div', undefined, 'usage-meta');
     if (account.bankedResets !== null) meta.append(element('span', `${account.bankedResets} banked ${account.bankedResets === 1 ? 'reset' : 'resets'}`));
     for (const expiry of account.resetExpirations) if (date(expiry)) meta.append(element('span', `Reset expires ${date(expiry)}`));
@@ -255,7 +302,7 @@ if (usageList && refreshUsage) {
       usageList.replaceChildren();
       const providers = [['codex', 'Codex'], ['claude', 'Claude']];
       for (const provider of [...new Set(data.accounts.map(account => account.provider))]) {
-        if (!providers.some(([id]) => id === provider)) providers.push([provider, provider]);
+        if (!providers.some(([id]) => id === provider)) providers.push([provider, providerName(provider)]);
       }
       for (const [id, name] of providers) {
         const accounts = data.accounts.filter(account => account.provider === id);
@@ -263,6 +310,8 @@ if (usageList && refreshUsage) {
         const heading = element('div', undefined, 'provider-heading');
         heading.append(element('h3', name), element('span', String(accounts.length), 'provider-count'));
         section.append(heading);
+        const overall = overallSummary(accounts);
+        if (overall) section.append(overall);
         const summary = creditSummary(accounts);
         if (summary) section.append(summary);
         if (!accounts.length) section.append(element('p', `No ${name} accounts available yet.`, 'provider-empty'));
@@ -296,15 +345,17 @@ if (providerForm) {
     providerPanel.hidden = data.status !== 'waiting';
     if (data.status === 'waiting') {
       providerLink.href = data.url;
-      providerLink.textContent = data.provider === 'codex' ? 'Open Codex sign-in' : 'Open Claude sign-in';
-      document.querySelector('#provider-instructions').textContent = data.provider === 'codex'
-        ? 'Open Codex sign-in, sign in to the account, and enter the code below.'
-        : 'Open Claude sign-in, sign in to the account, and approve access.';
-      providerDevice.hidden = data.provider !== 'codex';
-      callbackWrap.hidden = data.provider !== 'claude';
-      if (data.provider === 'codex') document.querySelector('#provider-code').textContent = data.deviceCode;
-      providerStatus.textContent = data.provider === 'codex' ? 'Waiting for authorization…' : 'The sign-in link expires in about five minutes.';
-      providerTimer = setTimeout(checkProvider, data.provider === 'codex' ? 3000 : 10000);
+      const name = providerName(data.provider);
+      const device = Boolean(data.deviceCode);
+      providerLink.textContent = `Open ${name} sign-in`;
+      document.querySelector('#provider-instructions').textContent = device
+        ? `Open ${name} sign-in, sign in to the account, and enter the code below.`
+        : `Open ${name} sign-in, sign in to the account, and approve access.`;
+      providerDevice.hidden = !device;
+      callbackWrap.hidden = device;
+      if (device) document.querySelector('#provider-code').textContent = data.deviceCode;
+      providerStatus.textContent = device ? 'Waiting for authorization…' : 'The sign-in link expires in about five minutes.';
+      providerTimer = setTimeout(checkProvider, device ? 3000 : 10000);
     } else if (['starting','exchanging','finishing'].includes(data.status)) {
       providerStatus.textContent = 'Connecting account…';
       providerTimer = setTimeout(checkProvider, 2000);
@@ -351,7 +402,7 @@ if (ownedAccounts) {
     if(!data.accounts.length)ownedAccounts.append(element('p','You have not connected an account yet.','note'));
     for(const account of data.accounts) {
       const row=element('section',undefined,'owned-card');const details=element('div');
-      const provider=account.provider==='codex'?'Codex':account.provider==='claude'?'Claude':account.provider;
+      const provider=providerName(account.provider);
       details.append(element('strong',`${provider} · ${account.displayName || account.email}`));
       if(account.displayName)details.append(element('p',account.email,'note'));
       details.append(element('p',account.visibility==='team'?'Shared with team':account.visibility==='personal'?'Personal · only you':'Custom team access','note'));
@@ -407,7 +458,7 @@ if(deviceList) {
 const adminList = document.querySelector('#admin-list');
 const adminStatus = document.querySelector('#admin-status');
 if (adminList) {
-  const providerNames = {codex: 'OpenAI / Codex', claude: 'Anthropic / Claude'};
+  const providerNames = {codex: 'OpenAI / Codex', claude: 'Anthropic / Claude', antigravity: 'Google / Gemini', xai: 'xAI / Grok'};
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -494,11 +545,11 @@ It expires in two hours and can be used once. Keep the code and resulting creden
 
 You may install the required software from its official source, open T3 Code, and supply the setup code above directly to the local installer. If that code has expired or was consumed without saving a connection, you may use my existing signed-in browser session at ${origin}/ to create a fresh private one-time setup prompt. Use my existing HUB access and already-shared accounts. Do not ask me or an administrator to copy codes or perform steps you can complete yourself.
 
-Reuse existing valid HUB credentials before creating any new enrollment. Preserve personal credentials, custom settings, models, skills, plugins, instructions, and conversations. Enable and repair the two HUB providers without changing unrelated provider preferences.
+Reuse existing valid HUB credentials before creating any new enrollment. Preserve personal credentials, custom settings, models, skills, plugins, instructions, and conversations. Enable and repair HUB Codex and HUB Claude, plus HUB Gemini when the hub offers Gemini models, without changing unrelated provider preferences.
 
 Make every MCP server, skill, plugin, and instruction file already set up in this computer's Claude and Codex installations available to the matching HUB provider in T3 Code. Do this by making the HUB homes share the same folders natively through links, not by copying files, as described in section 6.
 
-Recover automatically from the barriers documented below. Continue after a partial installation using its saved credential. Complete T3 onboarding, verify both HUB providers with separate harmless fresh conversations, verify usage and shared paths, and leave T3 ready to use.
+Recover automatically from the barriers documented below. Continue after a partial installation using its saved credential. Complete T3 onboarding, verify each HUB provider setup registered with separate harmless fresh conversations, verify usage and shared paths, and leave T3 ready to use.
 
 Use normal shell tools and local APIs for installation. You may use computer or browser controls for the HUB portal and T3 interface, including in a workspace that otherwise prefers realm connections. Follow applicable tool permission requirements. Do not bypass MFA, operating-system approval, ownership restrictions, or access controls. If a required authorization is genuinely unavailable, finish all independent work and report the single exact remaining requirement.
 
@@ -533,7 +584,7 @@ Setup is complete only when all of these are true:
 - T3 Code is open and initial onboarding is complete.
 - A working Node.js 22-or-newer executable and npm are available.
 - Compatible Codex and Claude executables are installed and reachable by T3.
-- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog.
+- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog. When the catalog offers gemini-* models, HUB Gemini is also enabled and ready on T3's Antigravity driver (sign-in method: Gemini API key), with the Antigravity CLI installed, and shows the Gemini models setup reported (Antigravity's own names such as gemini-4-neon, each with an effort option; these differ from the hub's catalog names such as gemini-4-neon-xhigh).
 - Each HUB provider completes a separate fresh conversation.
 - Per-account usage is visible in T3 for accounts that expose it.
 - Shared configuration paths resolve correctly and existing personal files are preserved.
@@ -742,7 +793,7 @@ If the helper hides the underlying reason, inspect the relevant local T3 trace o
 
 Save this block as finish-hub.cjs inside the private setup directory. It contains no credentials.
 
-It repairs only instances whose driver and home directory identify the standard HUB connection. It preserves unrelated providers, custom models, and other environment variables. Existing matching HUB entries are explicitly enabled because this task requests both HUB providers to work.
+It repairs only instances whose driver and home directory identify the standard HUB connection. It preserves unrelated providers, custom models, and other environment variables. Existing matching HUB entries are explicitly enabled because this task requests the HUB providers to work. HUB Gemini (Antigravity driver) has no home directory, so the adapter leaves it to the helper, which creates or converts it.
 
 ${fence}js
 'use strict';
@@ -945,7 +996,7 @@ The original personal Codex or Claude entry may still be unavailable because it 
 
 At the Projects step, finish onboarding without importing unrelated project history. Use "Start without a project" for the connection tests. Do not send private repository files to a model to test enrollment.
 
-In two separate fresh conversations:
+In separate fresh conversations:
 
 1. Select HUB Codex and a model actually advertised by the current HUB catalog. Send:
 
@@ -961,7 +1012,14 @@ Connection test only. Do not use tools, inspect files, or change anything.
 Reply with exactly: HUB Claude OK
 ${fence}
 
-Wait for completed assistant responses. Both must succeed. Use a model available to this connection; do not pin yesterday's model list or infer access merely because a model appears in a menu.
+3. If setup registered HUB Gemini, select HUB Gemini and one of its gemini-* models. Send:
+
+${fence}
+Connection test only. Do not use tools, inspect files, or change anything.
+Reply with exactly: HUB Gemini OK
+${fence}
+
+Wait for completed assistant responses. Each test must succeed. Use a model available to this connection; do not pin yesterday's model list or infer access merely because a model appears in a menu.
 
 A catalog refresh does not guarantee that a cached provider process reloads configuration. Use new conversations with fresh provider processes. If a new conversation still reuses a stale process, close or refresh only that idle test session. Do not restart T3 or interrupt active work by default.
 
@@ -969,7 +1027,7 @@ The reference setup completed both exact-response tests successfully.
 
 ## 8. Verify usage, shared paths, preservation, and cleanup
 
-Open T3's Usage view and choose Limits. Verify that accessible Codex and Claude account limits appear. Account counts and percentages depend on the signed-in user's live access; do not hard-code the reference installation's values. If supported telemetry remains unreachable after bounded retries, report it as an outstanding verification issue instead of claiming that usage works.
+Open T3's Usage view and choose Limits. Verify that accessible Codex and Claude account limits appear. Gemini accounts do not appear there; that is expected. Account counts and percentages depend on the signed-in user's live access; do not hard-code the reference installation's values. If supported telemetry remains unreachable after bounded retries, report it as an outstanding verification issue instead of claiming that usage works.
 
 Expected shared paths (HUB path -> normal personal path):
 - ~/.dittodub-provider-hub/codex/config.toml -> ~/.codex/config.toml (includes Codex MCP servers)
@@ -1002,6 +1060,7 @@ Leave T3 open with the working HUB providers available. Report which real checks
 - Claude not installed: complete the official installer, verify the executable, then refresh HUB discovery.
 - Claude installed but "not found": put its real bin directory in the HUB provider environment. A new Terminal window does not repair T3's existing environment.
 - Credentials saved, then "T3 rejected the settings request": inspect the redacted underlying error. For server.getSettings, use section 5; reuse the saved credential.
+- HUB Gemini needs attention: check in T3 Settings > Providers that the Antigravity CLI is installed (install it there if not), then rerun setup. Keep its sign-in method as Gemini API key and its GOOGLE_GEMINI_BASE_URL pointing at this hub. Never switch it to Google account sign-in or enter another API key: that bypasses the hub.
 - One HUB entry is disabled: enable that requested HUB instance while preserving unrelated provider preferences. Rerun registration and verify its ready state.
 - Provider is ready but a new turn fails: read the test turn's actual error. Check its selected HUB instance, model access, binary, routing, and fresh-process state. Retry only after addressing the cause.
 - Provider models are missing: read the live /v1/models catalog through the helper's existing authenticated connection and sync it. Preserve custom entries and model preferences.

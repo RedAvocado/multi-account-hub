@@ -47,3 +47,50 @@ test('provider logins are isolated per person and hand the verified staged crede
     assert.equal(fs.existsSync(c.stage),false);assert.equal(fs.existsSync(d.stage),false);
   } finally {connect.close();fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+test('Gemini and Grok sign-ins use the Google callback and xAI device flows',async()=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'hub-provider-flow-'));
+  const children=[];const claims=[];
+  const admin={async claimAccount(identity,record,visibility){claims.push({identity,record,visibility});return {email:record.email,assigned:true};}};
+  const spawn=(helper,args)=>{
+    const process=new EventEmitter();process.pid=1234;process.exitCode=null;process.killed=false;
+    process.stdout=new PassThrough();process.stderr=new PassThrough();process.stdin=new PassThrough();
+    process.kill=()=>{process.killed=true;};
+    const stage=path.dirname(args[args.indexOf('-config')+1]);
+    children.push({process,stage,args});
+    setImmediate(()=>{
+      if(args.includes('-antigravity-login')) {
+        const port=args[args.indexOf('-oauth-callback-port')+1];
+        process.stdout.write('Visit the following URL to continue authentication:\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&redirect_uri='+
+          encodeURIComponent(`http://localhost:${port}/oauth-callback`)+'&state='+('b'.repeat(32))+'\n');
+      } else process.stdout.write('\nTo authenticate, please visit:\nhttps://accounts.x.ai/oauth2/device?user_code=WXYZ-9876\n\nThen enter this code: WXYZ-9876\n\n');
+    });
+    return process;
+  };
+  const connect=createProviderConnect({directory,admin,spawn,helper:'/synthetic/helper'});
+  const riley={id:'riley-session',name:'riley',email:'riley@example.org'};
+  const jordan={id:'jordan-session',name:'jordan',email:'jordan@example.org'};
+  try {
+    const gemini=await connect.start(riley,{provider:'antigravity',visibility:'personal'});
+    assert.equal(gemini.status,'waiting');assert.match(gemini.url,/^https:\/\/accounts\.google\.com\//);assert.equal(gemini.deviceCode,undefined);
+    const grok=await connect.start(jordan,{provider:'xai',visibility:'team'});
+    assert.equal(grok.deviceCode,'WXYZ-9876');assert.equal(grok.url,'https://accounts.x.ai/oauth2/device?user_code=WXYZ-9876');
+    await assert.rejects(connect.submit(jordan,{callback:'http://localhost:1/oauth-callback?state=x&code=y'}),e=>e.status===409);
+    const g=children.find(x=>x.args.includes('-antigravity-login'));
+    const port=g.args[g.args.indexOf('-oauth-callback-port')+1];
+    await assert.rejects(connect.submit(riley,{callback:`http://localhost:54545/callback?state=${'b'.repeat(32)}&code=abc`}),e=>e.status===400);
+    await assert.rejects(connect.submit(riley,{callback:`http://localhost:${port}/oauth-callback?state=wrong&code=abc`}),e=>e.status===400);
+    let written='';g.process.stdin.on('data',chunk=>{written+=chunk;});
+    await connect.submit(riley,{callback:`localhost:${port}/oauth-callback?state=${'b'.repeat(32)}&code=abc&scope=email`});
+    assert.match(written,new RegExp(`^http://localhost:${port}/oauth-callback\\?`));
+    fs.writeFileSync(path.join(g.stage,'auth','one.json'),JSON.stringify({type:'antigravity',email:'riley@example.com',access_token:'test',refresh_token:'test'}));
+    g.process.exitCode=0;g.process.emit('close',0);
+    assert.equal((await connect.status(riley)).status,'complete');
+    const x=children.find(c=>c.args.includes('-xai-login'));
+    fs.writeFileSync(path.join(x.stage,'auth','one.json'),JSON.stringify({type:'claude',email:'jordan@example.com',access_token:'test',refresh_token:'test'}));
+    x.process.exitCode=0;x.process.emit('close',0);
+    assert.equal((await connect.status(jordan)).status,'failed');
+    assert.deepEqual(claims.map(c=>c.record.type),['antigravity']);
+    await assert.rejects(connect.start(riley,{provider:'gemini',visibility:'personal'}),e=>e.status===400);
+  } finally {connect.close();fs.rmSync(directory,{recursive:true,force:true});}
+});

@@ -286,11 +286,12 @@ function createAdministration({directory, authDir, management = managementClient
       if (a.account_uuid !== b.account_uuid) return false;
       return !(a.organization_uuid && b.organization_uuid) || a.organization_uuid === b.organization_uuid;
     }
+    if (a.type === 'xai' && a.sub && b.sub) return a.sub === b.sub;
     return String(a.email || '').toLowerCase() === String(b.email || '').toLowerCase(); // Legacy credentials: conservative fallback.
   }
   function claimAccount(identity, record, visibility) {
     return serialize(async () => {
-      if (!record || !['claude','codex'].includes(record.type) || typeof record.email !== 'string' ||
+      if (!record || !['claude','codex','antigravity','xai'].includes(record.type) || typeof record.email !== 'string' ||
           !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(record.email) || record.email.length > 254 ||
           typeof record.access_token !== 'string' || !record.access_token || typeof record.refresh_token !== 'string' || !record.refresh_token ||
           !['personal','team'].includes(visibility)) throw new AdminError(400, 'The provider did not return a usable account.');

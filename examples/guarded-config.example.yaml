@@ -11,6 +11,22 @@ access:
   api-keys: ["REPLACE_WITH_RANDOM_INTERNAL_MEMBER_KEY"]
 oauth:
   auth-dir: "/Users/YOUR_USER/.cli-proxy-api"
+  # Google accounts (Gemini) also offer Claude and GPT models. Keep those
+  # on Claude and Codex accounts; Google accounts serve Gemini only.
+  excluded-models:
+    antigravity:
+      - "claude-*"
+      - "gpt-*"
+  # The Antigravity CLI (T3's HUB Gemini) sends base model IDs and passes the
+  # effort separately. Map them to the Google account models; fork keeps the
+  # original IDs for other clients.
+  model-alias:
+    antigravity:
+      - {name: "gemini-4-neon-xhigh", alias: "gemini-4-neon", fork: true}
+      - {name: "gemini-4-hydrogen-xhigh", alias: "gemini-4-hydrogen", fork: true}
+      - {name: "gemini-4-carbon-high", alias: "gemini-4-carbon", fork: true}
+      - {name: "gemini-4-argon-high", alias: "gemini-4-argon", fork: true}
+      - {name: "gemini-3.8-flash-high", alias: "gemini-3.8-flash", fork: true}
 routing:
   strategy: "round-robin"
   session-affinity: true

@@ -111,6 +111,11 @@ details[open] summary { margin-bottom: 12px; }
 .usage-details { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 12px; }
 .plan-pill { color: #bfdbfe; background: rgba(37, 99, 235, .22); border-radius: 999px; padding: 2px 9px; font-weight: 500; }
 .plan-renewal { color: var(--soft); white-space: nowrap; }
+.plan-size { color: var(--soft); border: 1px solid rgba(148, 163, 184, .35); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.plan-size.unknown { color: var(--muted); border-style: dashed; }
+.provider-overall { border: 1px solid rgba(148, 163, 184, .25); border-radius: 10px; padding: 10px 12px; margin: 0 0 10px; display: grid; gap: 6px; }
+.provider-overall-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.provider-overall-total { color: var(--muted); font-size: 12px; }
 .plan-renewal.unavailable { color: var(--muted); }
 .usage-metrics { min-width: 0; }
 .usage-row { display: flex; gap: 10px; align-items: center; min-height: 26px; font-size: 12px; }

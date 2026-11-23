@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/banner.png" alt="DittoDub logo above the title Multi-Account Hub" width="100%"></p>
 
-One always-on computer holds all your Claude and Codex accounts. Every
+One always-on computer holds all your Claude, Codex, Gemini and Grok accounts. Every
 computer you work on connects to it with its own key: laptops, desktops,
 servers. T3 Code shows each account's remaining usage and can spend Codex reset
 credits from its usage panel.
@@ -73,7 +73,7 @@ What the hub adds:
                  │                (member keys never leave the hub)
    CLIProxyAPI   + key router: picks one of the member's accounts,
                  │               keeps sessions on the same account
-   Anthropic · OpenAI
+   Anthropic · OpenAI · Google (Gemini) · xAI (Grok)
 ```
 
 | Piece | What it does |
@@ -176,6 +176,11 @@ one day of private history across restarts. Refills, reset crossings and gaps
 longer than three minutes are excluded. Rates start after five observed minutes;
 partial windows show their observed duration as history builds.
 
+The monitor also checks each readable Codex and Claude plan every fifteen
+minutes. It stores a private baseline, detects upgrades or downgrades, and
+queues one Discord alert per observed transition; the Usage page immediately
+uses the newly reported plan size when calculating the weighted overall bar.
+
 The same dashboard also shows activity by hub member: model request counts and
 traffic in the trailing 10 minutes, 24 hours, and 1 week. The gateway records
 aggregate counters by authenticated member without retaining prompts or
@@ -192,6 +197,23 @@ retries and remain explicitly unverified in
 the private `claude-extra-usage-policy.json` status file; they do not interrupt
 model streams. This periodic check cannot prevent a charge between someone
 enabling extra usage outside the hub and the next successful check.
+
+### Gemini and Grok accounts
+
+Google accounts (Gemini, through Antigravity sign-in) and xAI accounts (Grok)
+connect like Codex and Claude: on the website choose **Gemini** or **Grok**
+under **Connect an account**, or sign in from the hub terminal (step 5). Grok
+uses a device code. Gemini ends on a `localhost` address that you paste back,
+like Claude. Ownership, sharing and per-member routing work the same way.
+
+Google accounts also offer Claude and GPT models. `oauth.excluded-models` in
+`guarded-config.yaml` hides those, so Claude and Codex requests stay on
+Claude and Codex accounts. The hub cannot read Gemini or Grok quota: their
+accounts show as connected without usage bars, aren't in T3's usage panel,
+and new sessions spread evenly across them. After connecting the first
+account of either kind, rerun setup on each computer. Gemini models appear
+under a separate **HUB Gemini** provider in T3, which runs Google's
+Antigravity CLI; Grok models appear under **HUB Codex**.
 
 ## Choose a mode
 
@@ -289,6 +311,8 @@ python3 hub-admin.py add-member alex alex@example.com --admin
 # Sign a provider account in on the hub, then say who owns it and who can use it
 ./cliproxyapi-auth-helper -config guarded-config.yaml -codex-device-login
 ./cliproxyapi-auth-helper -config guarded-config.yaml -claude-login
+./cliproxyapi-auth-helper -config guarded-config.yaml -antigravity-login   # Gemini (Google account)
+./cliproxyapi-auth-helper -config guarded-config.yaml -xai-login           # Grok (xAI account)
 python3 hub-admin.py accounts
 python3 hub-admin.py share codex:alex@example.com alex personal
 python3 hub-admin.py enable alex
@@ -352,7 +376,20 @@ configured HUB provider in T3; setting `CODEX_HOME` alone does not select
 HUB routing.
 
 Model discovery reads the authenticated hub `/v1/models` endpoint. OpenAI
-coding models go to Codex; Anthropic Claude models go to Claude. Image/audio
+coding models go to Codex; Anthropic Claude models go to Claude. Gemini
+models from connected Google accounts go to **HUB Gemini**, which runs
+Google's Antigravity CLI through T3's Antigravity driver in Gemini API key
+mode: the device key is the API key and `GOOGLE_GEMINI_BASE_URL` points at
+the hub, which serves the Gemini API (`/v1beta/models/gemini-*`) to device
+keys sent as `x-goog-api-key`. The CLI sends model families (`gemini-4-neon`)
+with the effort separately, so `oauth.model-alias.antigravity` in
+`guarded-config.yaml` maps each family to its Google account model (with
+`fork: true`, keeping the original IDs). Setup creates HUB Gemini once Gemini
+models are advertised, installs the Antigravity CLI through T3 if needed,
+converts a Codex-based HUB Gemini from older setup versions, hides
+Antigravity models the hub has no account for when it is first created, and
+moves Gemini models that older setup versions added to HUB Codex. Grok
+models from connected xAI accounts go to HUB Codex. Image/audio
 models and internal helpers are excluded. Missing coding models are added
 through T3's supported custom-model settings. Existing custom models,
 provider names, unrelated launch arguments, disabled states, model preferences,
