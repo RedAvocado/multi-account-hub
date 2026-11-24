@@ -186,7 +186,7 @@ function createMonitor({directory,authDir,hubUrl='',management=managementClient(
   }
   function authConcern(file) {
     const status=String(file.status_message||'').slice(0,2000);
-    return /(?:^|\D)401(?:\D|$)|unauthori[sz]ed|invalid_grant|invalid[_ -]?token|token (?:expired|revoked)|authentication_error|refresh.{0,20}(?:expired|revoked|invalid|reuse)/i.test(status);
+    return /(?:^|\D)401(?:\D|$)|unauthori[sz]ed|invalid[_ -]?grant|invalid[_ -]?token|token (?:expired|revoked)|authentication_error|refresh.{0,20}(?:expired|revoked|invalid|reuse)/i.test(status);
   }
   async function probe(account) {
     if(account.invalid)return 'invalid';
@@ -195,7 +195,9 @@ function createMonitor({directory,authDir,hubUrl='',management=managementClient(
     if(file.type==='codex') {
       url='https://chatgpt.com/backend-api/wham/usage';header['ChatGPT-Account-ID']=account.accountId;header['User-Agent']='codex-tui/0.149.1';
     } else {
-      url='https://api.anthropic.com/api/oauth/usage';header['User-Agent']='claude-cli/2.1.280 (external, cli)';header['anthropic-beta']='oauth-2025-04-20';
+      // Probe /api/oauth/profile rather than /api/oauth/usage so rate limits on
+      // the usage endpoint cannot mask a 401 from an expired Claude token.
+      url='https://api.anthropic.com/api/oauth/profile';header['User-Agent']='claude-cli/2.1.312 (external, cli)';header['anthropic-beta']='oauth-2025-04-20';
     }
     try {
       const result=await management('api-call',{auth_index:file.auth_index,method:'GET',url,header});
@@ -228,7 +230,8 @@ function createMonitor({directory,authDir,hubUrl='',management=managementClient(
     previous.lastCheckAt=now();
     previous.fileMtime=account.fileMtime;
     previous.nextProbeAt=now()+(outcome==='transient'?STATUS_INTERVAL:CHECK_INTERVAL);
-    if(outcome==='ok' && file.unavailable===true && authConcern(file)) {
+    const probeSucceeded=outcome==='ok';
+    if((outcome==='ok' || outcome==='transient') && file.unavailable===true && authConcern(file)) {
       if(!previous.suspectSince) previous.suspectSince=now();
       if(now()-previous.suspectSince>=STATUS_INTERVAL) outcome='recorded';
       else previous.nextProbeAt=now()+STATUS_INTERVAL;
@@ -236,7 +239,7 @@ function createMonitor({directory,authDir,hubUrl='',management=managementClient(
     if(outcome==='ok') {previous.incident=false;previous.lastAlertAt=0;}
     else if(['unauthorized','forbidden','invalid','recorded'].includes(outcome)) {
       if(!previous.incident || !previous.lastAlertAt || now()-previous.lastAlertAt>=REMINDER_INTERVAL) {
-        const note=outcome==='recorded'?'The hub reports a persistent authentication error, although the basic account check succeeded.':
+        const note=outcome==='recorded'?(probeSucceeded?'The hub reports a persistent authentication error, although the basic account check succeeded.':'The hub reports a persistent authentication error.'):
           outcome==='forbidden'?'Provider access was denied after repeated checks.':'Authentication failed after repeated checks'+(forced?' and an automatic refresh attempt.':'.');
         const text=`⚠️ Multi-Account Hub: account needs attention\n${accountLabel(file)}\n${note}\nReconnect it ${hubUrl?`in the hub website (${hubUrl})`:'on the hub computer'} if needed.`;
         enqueue(`auth-${id}-${Math.floor(now()/REMINDER_INTERVAL)}`,text);

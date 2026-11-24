@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {createAdministration} = require('./admin-service.cjs');
+const {EventEmitter} = require('node:events');
+const {createAdministration, authStateResetter} = require('./admin-service.cjs');
 
 test('personal ownership, sharing, duplicate claims, and reauthentication stay inside exact routing rules', async () => {
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'hub-ownership-'));
@@ -131,5 +132,47 @@ test('a lost routing response cannot make a shared account appear personal', asy
     getDown=false;
     assert.equal((await admin.mine(owner)).accounts[0].visibility,'team');
     assert.ok(config.users.every(u=>u.primary.includes('id=personal.json')));
+  } finally {fs.rmSync(directory,{recursive:true,force:true});}
+});
+
+test('reconnecting an existing account waits for file reload and clears stale invalid grant state', async () => {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'hub-reset-state-'));
+  const authDir=path.join(directory,'auth');fs.mkdirSync(authDir);
+  fs.writeFileSync(path.join(authDir,'management-key'),'synthetic-mgmt-key\n',{mode:0o600});
+  const calls=[];let getCount=0;
+  const writtenAt=Date.now();
+  const request=(options,callback)=>{
+    const req=new EventEmitter();req.setTimeout=()=>{};
+    const chunks=[];
+    req.write=chunk=>chunks.push(Buffer.from(chunk));
+    req.end=chunk=>{
+      if(chunk)chunks.push(Buffer.from(chunk));
+      const body=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):undefined;
+      calls.push({method:options.method,path:options.path,body});
+      const res=new EventEmitter();res.statusCode=200;
+      callback(res);
+      process.nextTick(()=>{
+        if(options.method==='GET') {
+          getCount++;
+          const modtime=new Date(getCount===1?writtenAt-60000:writtenAt+500).toISOString();
+          res.emit('data',Buffer.from(JSON.stringify({files:[{
+            id:'claude-team.json',disabled:false,unavailable:true,status_message:'invalid grant (retrying)',modtime,
+          }]})));
+        } else {
+          res.emit('data',Buffer.from(JSON.stringify({status:'ok',disabled:body.disabled})));
+        }
+        res.emit('end');
+      });
+    };
+    return req;
+  };
+  try {
+    const reset=authStateResetter(authDir,{request,pause:async()=>{}});
+    assert.equal(await reset('claude-team.json',writtenAt),true);
+    assert.equal(getCount,2);
+    assert.deepEqual(calls.filter(c=>c.method==='PATCH'),[
+      {method:'PATCH',path:'/v0/management/auth-files/status',body:{name:'claude-team.json',disabled:true}},
+      {method:'PATCH',path:'/v0/management/auth-files/status',body:{name:'claude-team.json',disabled:false}},
+    ]);
   } finally {fs.rmSync(directory,{recursive:true,force:true});}
 });

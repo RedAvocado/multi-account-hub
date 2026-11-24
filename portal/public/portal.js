@@ -333,8 +333,12 @@ if (usageList && refreshUsage) {
   setInterval(() => loadUsage(), 30 * 1000);
 }
 
+let reconnectProviderAccount = null;
 const providerForm = document.querySelector('#provider-start-form');
 if (providerForm) {
+  const providerSection = document.querySelector('#provider-connect');
+  const providerType = document.querySelector('#provider-type');
+  const providerVisibility = document.querySelector('#provider-visibility');
   const providerPanel = document.querySelector('#provider-flow');
   const providerStatus = document.querySelector('#provider-status');
   const providerLink = document.querySelector('#provider-link');
@@ -342,7 +346,7 @@ if (providerForm) {
   const callbackWrap = document.querySelector('#provider-callback-wrap');
   const callbackForm = document.querySelector('#provider-callback-form');
   const callbackField = document.querySelector('#provider-callback');
-  let providerTimer, previousStatus = 'idle';
+  let providerTimer, previousStatus = 'idle', reconnectingEmail = '';
   function showProvider(data) {
     clearTimeout(providerTimer);
     const active = ['starting','waiting','exchanging','finishing'].includes(data.status);
@@ -352,10 +356,11 @@ if (providerForm) {
       providerLink.href = data.url;
       const name = providerName(data.provider);
       const device = Boolean(data.deviceCode);
+      const target = reconnectingEmail ? ` to ${reconnectingEmail}` : ' to the account';
       providerLink.textContent = `Open ${name} sign-in`;
       document.querySelector('#provider-instructions').textContent = device
-        ? `Open ${name} sign-in, sign in to the account, and enter the code below.`
-        : `Open ${name} sign-in, sign in to the account, and approve access.`;
+        ? `Open ${name} sign-in, sign in${target}, and enter the code below.`
+        : `Open ${name} sign-in, sign in${target}, and approve access.`;
       providerDevice.hidden = !device;
       callbackWrap.hidden = device;
       if (device) document.querySelector('#provider-code').textContent = data.deviceCode;
@@ -365,23 +370,55 @@ if (providerForm) {
       providerStatus.textContent = 'Connecting account…';
       providerTimer = setTimeout(checkProvider, 2000);
     } else if (data.status === 'complete') {
+      reconnectingEmail = '';
       providerStatus.textContent = data.assigned
         ? `${data.account} connected. ${data.visibility === 'team' ? 'Shared with the team.' : 'Personal: only you can use it.'}`
         : `${data.account} connected, but the requested sharing setting could not be confirmed. Check Your connected accounts or ask the administrator.`;
       document.dispatchEvent(new Event('hub:accounts-changed'));
-    } else if (data.status === 'failed') providerStatus.textContent = data.message || 'Sign-in did not complete. Please try again.';
-    else providerStatus.textContent = previousStatus !== 'idle' && previousStatus !== 'complete' ? 'The sign-in ended or expired. Start again when ready.' : '';
+    } else if (data.status === 'failed') {
+      reconnectingEmail = '';
+      providerStatus.textContent = data.message || 'Sign-in did not complete. Please try again.';
+    } else {
+      reconnectingEmail = '';
+      providerStatus.textContent = previousStatus !== 'idle' && previousStatus !== 'complete' ? 'The sign-in ended or expired. Start again when ready.' : '';
+    }
     previousStatus = data.status;
   }
   async function checkProvider() {
     try {showProvider(await post('/portal/providers/status'));}
     catch(error) {providerForm.hidden=false;providerPanel.hidden=true;providerStatus.textContent=error.message;}
   }
+  async function startProvider(provider, visibility, email = '') {
+    const button = providerForm.querySelector('button[type="submit"]');
+    button.disabled = true;
+    providerStatus.textContent = '';
+    try {
+      reconnectingEmail = email;
+      showProvider(await post('/portal/providers/start', {provider, visibility}));
+    } catch (error) {
+      reconnectingEmail = '';
+      providerStatus.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+  reconnectProviderAccount = async account => {
+    providerSection?.scrollIntoView({behavior: 'smooth', block: 'start'});
+    if (providerType) providerType.value = account.provider;
+    try { await post('/portal/providers/cancel'); } catch (_) {}
+    callbackField.value = '';
+    previousStatus = 'idle';
+    if (account.visibility === 'personal' || account.visibility === 'team') {
+      if (providerVisibility) providerVisibility.value = account.visibility;
+      await startProvider(account.provider, account.visibility, account.email);
+    } else {
+      showProvider({status: 'idle'});
+      providerStatus.textContent = `Choose Personal or Shared with the team above, then click Connect account to reconnect ${account.email}.`;
+    }
+  };
   providerForm.addEventListener('submit', async event => {
-    event.preventDefault();const button=providerForm.querySelector('button[type="submit"]');button.disabled=true;providerStatus.textContent='';
-    try {showProvider(await post('/portal/providers/start',{provider:document.querySelector('#provider-type').value,visibility:document.querySelector('#provider-visibility').value}));}
-    catch(error) {providerStatus.textContent=error.message;}
-    finally {button.disabled=false;}
+    event.preventDefault();
+    await startProvider(providerType.value, providerVisibility.value);
   });
   callbackForm.addEventListener('submit', async event => {
     event.preventDefault();const button=callbackForm.querySelector('button[type="submit"]');button.disabled=true;providerStatus.textContent='';
@@ -390,7 +427,7 @@ if (providerForm) {
     finally {button.disabled=false;}
   });
   document.querySelector('#provider-cancel').addEventListener('click', async () => {
-    try {await post('/portal/providers/cancel');callbackField.value='';previousStatus='idle';showProvider({status:'idle'});}
+    try {await post('/portal/providers/cancel');callbackField.value='';previousStatus='idle';reconnectingEmail='';showProvider({status:'idle'});}
     catch(error) {providerStatus.textContent=error.message;}
   });
   checkProvider();
@@ -411,8 +448,15 @@ if (ownedAccounts) {
       details.append(element('strong',`${provider} · ${account.displayName || account.email}`));
       if(account.displayName)details.append(element('p',account.email,'note'));
       details.append(element('p',account.visibility==='team'?'Shared with team':account.visibility==='personal'?'Personal · only you':'Custom team access','note'));
-      if(account.needsAttention)details.append(element('p','Authentication needs attention. Reconnect this account above.','error'));
+      if(account.needsAttention)details.append(element('p','Authentication needs attention. Reconnect this account to restore access.','error'));
       const controls=element('div',undefined,'member-actions');
+      if(reconnectProviderAccount && Object.hasOwn(PROVIDER_NAMES, account.provider)) {
+        const reconnect=element('button','Reconnect',account.needsAttention?'':'secondary');reconnect.type='button';
+        reconnect.addEventListener('click',async()=>{reconnect.disabled=true;ownedStatus.textContent='';
+          try{await reconnectProviderAccount(account);}
+          finally{reconnect.disabled=false;}});
+        controls.append(reconnect);
+      }
       for(const [visibility,label] of [['personal','Keep personal'],['team','Share with team']]) {
         const button=element('button',label,'secondary');button.type='button';
         button.disabled=account.visibility===visibility;

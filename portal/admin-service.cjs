@@ -33,7 +33,58 @@ function managementClient(authDir) {
   });
 }
 
-function createAdministration({directory, authDir, management = managementClient(authDir)}) {
+function authStateResetter(authDir, {request = http.request, pause = ms => new Promise(resolve => setTimeout(resolve, ms))} = {}) {
+  function api(method, endpoint, body) {
+    return new Promise((resolve, reject) => {
+      let key;
+      try { key = fs.readFileSync(path.join(authDir, 'management-key'), 'utf8').trim(); }
+      catch (_) { return reject(new Error('management unavailable')); }
+      const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+      const headers = {authorization: `Bearer ${key}`, 'content-type': 'application/json'};
+      if (payload) headers['content-length'] = payload.length;
+      const req = request({host: '127.0.0.1', port: 8317, path: `/v0/management/${endpoint}`, method, headers}, reply => {
+        const chunks = []; let size = 0;
+        reply.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) reply.destroy(); else chunks.push(chunk); });
+        reply.on('error', reject);
+        reply.on('end', () => {
+          if (reply.statusCode !== 200) return reject(new Error(`http_${reply.statusCode}`));
+          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+          catch (_) { reject(new Error('invalid response')); }
+        });
+      });
+      req.setTimeout(10000, () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+  const staleAuthError = message => /(?:^|\D)401(?:\D|$)|unauthori[sz]ed|invalid[_ -]?grant|invalid[_ -]?token|token (?:expired|revoked)|authentication_error/i.test(String(message || '').slice(0, 2000));
+  return async (id, writtenMtimeMs) => {
+    // Wait until CLIProxyAPI reloads the overwritten file from disk before
+    // toggling status, so PatchAuthFileStatus cannot persist stale in-memory tokens.
+    let entry = null;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const list = await api('GET', 'auth-files');
+      const found = Array.isArray(list?.files) ? list.files.find(file => file?.id === id) : null;
+      const loadedMtime = found?.modtime ? Date.parse(found.modtime) : NaN;
+      if (found && (!Number.isFinite(writtenMtimeMs) || (Number.isFinite(loadedMtime) && loadedMtime >= writtenMtimeMs - 1000))) {
+        entry = found;
+        break;
+      }
+      if (attempt < 14) await pause(200);
+    }
+    if (!entry || entry.disabled === true || entry.unavailable !== true || !staleAuthError(entry.status_message)) return false;
+    await api('PATCH', 'auth-files/status', {name: id, disabled: true});
+    try {
+      await pause(150);
+    } finally {
+      await api('PATCH', 'auth-files/status', {name: id, disabled: false});
+    }
+    return true;
+  };
+}
+
+function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir)}) {
   const usersFile = path.join(directory, 'gateway-users.json');
   const policiesFile = path.join(directory, 'account-ownership.json');
   let queue = Promise.resolve();
@@ -312,12 +363,19 @@ function createAdministration({directory, authDir, management = managementClient
       const id = active[0]?.id || `hub-${record.type}-${crypto.randomBytes(16).toString('hex')}.json`;
       const target = path.join(authDir,id);
       const temporary = path.join(authDir, `.hub-credential-${crypto.randomBytes(16).toString('hex')}.tmp`);
+      let writtenMtimeMs;
       try {
         const savedRecord = {...record,disabled:false};
         fs.writeFileSync(temporary,JSON.stringify(savedRecord)+'\n',{mode:0o600,flag:'wx'});
         if (active.length) fs.renameSync(temporary,target);
         else { fs.linkSync(temporary,target); fs.unlinkSync(temporary); }
+        writtenMtimeMs = fs.statSync(target).mtimeMs;
       } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+      // Overwriting an existing credential file clears 401 errors in CLIProxyAPI,
+      // but leaves stale refresh-time "invalid grant (retrying)" flags stuck until toggled.
+      if (active.length && typeof resetAuthState === 'function') {
+        try { await resetAuthState(id, writtenMtimeMs); } catch (_) { /* Best-effort runtime reset. */ }
+      }
       if (!active.length) { policies.accounts[id] = {owner:identity.name,visibility:'personal'}; writePolicies(policies); }
       try { await changeVisibility(identity,id,visibility); }
       catch (_) { return {id,email:record.email,assigned:false}; }
@@ -327,4 +385,4 @@ function createAdministration({directory, authDir, management = managementClient
   return {snapshot, setPermissions, setEnabled, mine, setVisibility, claimAccount};
 }
 
-module.exports = {AdminError, createAdministration};
+module.exports = {AdminError, createAdministration, authStateResetter};

@@ -128,3 +128,24 @@ test('persistent proxy authentication errors are reported even when a basic acco
     assert.match(loadEvents(directory)[0].content,/basic account check succeeded/);
   } finally {cleanup();}
 });
+
+test('Claude health probes use /api/oauth/profile and flag space-separated invalid grant even during probe 429s',async()=>{
+  const {directory,authDir,cleanup}=fixture();let clock=1800000000000;
+  const file={id:'claude.json',type:'claude',email:'team@example.com',auth_index:'c1',unavailable:true,status_message:'invalid grant (retrying)'};
+  fs.writeFileSync(path.join(authDir,file.id),JSON.stringify({type:'claude',access_token:'synthetic',refresh_token:'synthetic'}));
+  const urls=[];
+  const management=async (endpoint,body)=>{
+    if(endpoint==='auth-files')return {status:200,value:{files:[file]}};
+    urls.push(body.url);
+    return {status:200,value:{status_code:429}};
+  };
+  try {
+    const monitor=createMonitor({directory,authDir,management,now:()=>clock,pause:async()=>{},deliver:async()=>({status:200})});
+    await monitor.checkHealth({force:true});
+    assert.ok(urls.every(u=>u==='https://api.anthropic.com/api/oauth/profile'));
+    assert.equal(monitor.status().incidents,0);assert.equal(monitor.status().queued,0);
+    clock+=60001;await monitor.checkHealth();
+    assert.equal(monitor.status().incidents,1);assert.equal(monitor.status().queued,1);
+    assert.match(loadEvents(directory)[0].content,/persistent authentication error\./);
+  } finally {cleanup();}
+});
