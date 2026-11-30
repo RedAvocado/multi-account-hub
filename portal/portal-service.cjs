@@ -365,7 +365,8 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           let people = [];
           if (activity) {
             try {
-              const members = current.isAdmin && admin ? (await admin.snapshot()).users : [current];
+              // Every member sees the whole team's activity, not only admins.
+              const members = admin ? (await admin.snapshot()).users : [current];
               people = activity.getForUsers(members);
             } catch (_) {
               const own = activity.getForUser(current);
