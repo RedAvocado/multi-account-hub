@@ -105,14 +105,34 @@ if (usageList && refreshUsage) {
     while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++; }
     return `${amount >= 10 || index === 0 ? amount.toFixed(0) : amount.toFixed(1)} ${units[index]}`;
   };
-  const activityWindow = (item, label) => {
+  const windowRequests = (item, label) => {
+    const requests = item?.windows?.[label]?.requests;
+    return Number.isSafeInteger(requests) ? requests : 0;
+  };
+  const medalNames = ['gold', 'silver', 'bronze'];
+  const placeNames = ['1st', '2nd', '3rd'];
+  // Ties share a place, so two members tied for first both get gold.
+  const weeklyPlace = (person, people) => {
+    const requests = windowRequests(person, 'week');
+    if (people.length < 2 || requests <= 0) return 0;
+    return 1 + people.filter(other => windowRequests(other, 'week') > requests).length;
+  };
+  const activityWindow = (item, label, place = 0) => {
     const window = item?.windows?.[label] || {};
-    const requests = Number.isSafeInteger(window.requests) ? window.requests : 0;
+    const requests = windowRequests(item, label);
     const sent = bytes(Number.isSafeInteger(window.requestBytes) ? window.requestBytes : 0);
     const received = bytes(Number.isSafeInteger(window.responseBytes) ? window.responseBytes : 0);
     const line = element('div', undefined, 'person-usage-window');
     line.append(element('span', label === 'tenMinutes' ? '10 min' : label === 'day' ? '24 hours' : '1 week', 'usage-period'));
-    line.append(element('strong', `${number(requests)} ${requests === 1 ? 'request' : 'requests'}`, 'person-usage-requests'));
+    const count = element('strong', `${number(requests)} ${requests === 1 ? 'request' : 'requests'}`, 'person-usage-requests');
+    if (place >= 1 && place <= 3) {
+      const medal = element('span', String(place), `usage-medal usage-medal-${medalNames[place - 1]}`);
+      medal.setAttribute('role', 'img');
+      medal.setAttribute('aria-label', `${placeNames[place - 1]} this week`);
+      medal.title = `${placeNames[place - 1]} this week`;
+      count.prepend(medal);
+    }
+    line.append(count);
     line.append(element('span', `${sent} sent · ${received} received`, 'person-usage-bytes'));
     return line;
   };
@@ -132,7 +152,9 @@ if (usageList && refreshUsage) {
       if (person.email && person.email !== person.name) identity.append(element('span', person.email, 'usage-email'));
       card.append(identity);
       const windows = element('div', undefined, 'person-usage-windows');
-      for (const label of ['tenMinutes', 'day', 'week']) windows.append(activityWindow(person, label));
+      for (const label of ['tenMinutes', 'day', 'week']) {
+        windows.append(activityWindow(person, label, label === 'week' ? weeklyPlace(person, people) : 0));
+      }
       card.append(windows);
       list.append(card);
     }
