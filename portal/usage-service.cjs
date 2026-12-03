@@ -731,6 +731,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       if (!current || current.email !== account.email || current.provider !== account.provider || current.personal !== account.personal || current.owner !== account.owner) return [];
       const status = values[index];
       return [withPlanSize({id: accountId(account), provider: account.provider, email: account.email, organization: account.organization, displayName: account.displayName || '',
+        ...(account.pausedUntil ? {pausedUntil: account.pausedUntil} : {}),
         ...(status.value || {plan: null, windows: [], bankedResets: null, resetExpirations: [], renewsAt: null}),
         credits: status.value?.credits || null,
         ...(QUOTA_PROVIDERS.has(account.provider) ? {} : {usageReported: false}),

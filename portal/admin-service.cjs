@@ -33,8 +33,8 @@ function managementClient(authDir) {
   });
 }
 
-function authStateResetter(authDir, {request = http.request, pause = ms => new Promise(resolve => setTimeout(resolve, ms))} = {}) {
-  function api(method, endpoint, body) {
+function managementApi(authDir, request = http.request) {
+  return function api(method, endpoint, body) {
     return new Promise((resolve, reject) => {
       let key;
       try { key = fs.readFileSync(path.join(authDir, 'management-key'), 'utf8').trim(); }
@@ -57,7 +57,18 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
       if (payload) req.write(payload);
       req.end();
     });
-  }
+  };
+}
+
+// Switch an account on or off in the proxy. The proxy saves the setting in the
+// account file and stops routing to it while it is off.
+function authStatusClient(authDir) {
+  const api = managementApi(authDir);
+  return (id, disabled) => api('PATCH', 'auth-files/status', {name: id, disabled});
+}
+
+function authStateResetter(authDir, {request = http.request, pause = ms => new Promise(resolve => setTimeout(resolve, ms))} = {}) {
+  const api = managementApi(authDir, request);
   const staleAuthError = message => /(?:^|\D)401(?:\D|$)|unauthori[sz]ed|invalid[_ -]?grant|invalid[_ -]?token|token (?:expired|revoked)|authentication_error/i.test(String(message || '').slice(0, 2000));
   return async (id, writtenMtimeMs) => {
     // Wait until CLIProxyAPI reloads the overwritten file from disk before
@@ -84,10 +95,14 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
   };
 }
 
-function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir)}) {
+const MAX_PAUSE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir),
+  setAuthDisabled = authStatusClient(authDir), now = Date.now}) {
   const usersFile = path.join(directory, 'gateway-users.json');
   const policiesFile = path.join(directory, 'account-ownership.json');
   const syncFile = path.join(directory, 'access-sync.json');
+  const pausesFile = path.join(directory, 'account-pauses.json');
   let queue = Promise.resolve();
   const serialize = action => {
     const result = queue.then(action);
@@ -134,11 +149,35 @@ function createAdministration({directory, authDir, management = managementClient
       fs.renameSync(temporary, syncFile);
     } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
+  // Accounts switched off until a set time. The proxy's own off switch is
+  // also used to retire accounts, so this file is what marks one as paused.
+  function readPauses() {
+    try {
+      const data = JSON.parse(fs.readFileSync(pausesFile, 'utf8'));
+      if (!data || data.version !== 1 || !data.accounts || Array.isArray(data.accounts) || typeof data.accounts !== 'object') throw new Error('invalid pauses');
+      for (const [id, entry] of Object.entries(data.accounts)) {
+        if (path.basename(id) !== id || !entry || typeof entry.until !== 'string' || !Number.isFinite(Date.parse(entry.until)) ||
+            !/^[a-z][a-z0-9_-]{0,40}$/.test(entry.by || '')) throw new Error('invalid pause');
+      }
+      return data;
+    } catch (error) {
+      if (error.code === 'ENOENT') return {version: 1, accounts: {}};
+      throw new AdminError(503, 'Account pauses are unavailable.');
+    }
+  }
+  function writePauses(pauses) {
+    const temporary = path.join(directory, `.account-pauses-${crypto.randomBytes(16).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(pauses, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+      fs.renameSync(temporary, pausesFile);
+    } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  }
   function readAccounts() {
     const names = fs.readdirSync(authDir).filter(name => name.endsWith('.json'));
     if (names.length > 1000) throw new AdminError(503, 'Too many accounts to display.');
     const accounts = [];
     const policies = readPolicies();
+    const pauses = readPauses().accounts;
     let labels = {};
     try {
       const data = JSON.parse(fs.readFileSync(path.join(directory, 'account-labels.json'), 'utf8'));
@@ -159,8 +198,10 @@ function createAdministration({directory, authDir, management = managementClient
       const policy = policies?.accounts[id] || (policies === null ? {owner:'',visibility:'custom'} : null);
       const owner = policy?.owner || '';
       const visibility = policy?.visibility || 'unmanaged';
-      accounts.push({id, provider, email, organization, displayName, disabled: record.disabled === true,
-        owner, visibility, personal: visibility === 'personal'});
+      const pause = Object.hasOwn(pauses, id) ? pauses[id] : null;
+      accounts.push({id, provider, email, organization, displayName, disabled: record.disabled === true && !pause,
+        owner, visibility, personal: visibility === 'personal', pausedUntil: pause ? new Date(pause.until).toISOString() : null,
+        pausedBy: pause ? pause.by : null});
     }
     return accounts;
   }
@@ -440,7 +481,7 @@ function createAdministration({directory, authDir, management = managementClient
       const temporary = path.join(authDir, `.hub-credential-${crypto.randomBytes(16).toString('hex')}.tmp`);
       let writtenMtimeMs;
       try {
-        const savedRecord = {...record,disabled:false};
+        const savedRecord = {...record,disabled:Boolean(active.length && Object.hasOwn(readPauses().accounts, id))};
         fs.writeFileSync(temporary,JSON.stringify(savedRecord)+'\n',{mode:0o600,flag:'wx'});
         if (active.length) fs.renameSync(temporary,target);
         else { fs.linkSync(temporary,target); fs.unlinkSync(temporary); }
@@ -457,7 +498,63 @@ function createAdministration({directory, authDir, management = managementClient
       return {id,email:record.email,assigned:true};
     });
   }
-  return {snapshot, setPermissions, setSync, setEnabled, mine, setVisibility, claimAccount};
+  async function resume(id, pauses) {
+    if (fs.existsSync(path.join(authDir, id))) await setAuthDisabled(id, false);
+    delete pauses.accounts[id];
+    writePauses(pauses);
+  }
+  // Pause an account until a time, or resume it now with until: null. Owners
+  // can pause their own accounts; administrators can pause shared ones.
+  function setPause(identity, input) {
+    return serialize(async () => {
+      if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).sort().join(',') !== 'id,until' ||
+          typeof input.id !== 'string' || input.id.length > 255 || path.basename(input.id) !== input.id ||
+          (input.until !== null && typeof input.until !== 'string')) throw new AdminError(400, 'Invalid pause setting.');
+      const accounts = readAccounts();
+      const actors = gatewayUsers().filter(user => user.name === identity?.name &&
+        user.email?.toLowerCase() === String(identity?.email || '').toLowerCase() && user.enabled);
+      const account = accounts.find(item => item.id === input.id);
+      if (actors.length !== 1) throw new AdminError(403, 'Your hub access is disabled.');
+      if (!account || account.disabled) throw new AdminError(404, 'That account is not available.');
+      if (account.owner !== actors[0].name && !(actors[0].role === 'admin' && !account.personal)) {
+        throw new AdminError(403, account.personal ? 'Only its owner can pause a personal account.' : 'Only the account owner or an administrator can pause this account.');
+      }
+      const pauses = readPauses();
+      if (input.until === null) {
+        if (Object.hasOwn(pauses.accounts, input.id)) {
+          try { await resume(input.id, pauses); }
+          catch (_) { throw new AdminError(503, 'The account could not be resumed. Try again.'); }
+        }
+        return {ok: true, pausedUntil: null};
+      }
+      const until = Date.parse(input.until);
+      if (!Number.isFinite(until) || until < now() + 60 * 1000) throw new AdminError(400, 'Choose a time at least a minute from now.');
+      if (until > now() + MAX_PAUSE_MS) throw new AdminError(400, 'An account can be paused for at most 30 days.');
+      const previous = pauses.accounts[input.id];
+      pauses.accounts[input.id] = {until: new Date(until).toISOString(), by: actors[0].name};
+      writePauses(pauses);
+      try { await setAuthDisabled(input.id, true); }
+      catch (_) {
+        if (previous) pauses.accounts[input.id] = previous; else delete pauses.accounts[input.id];
+        writePauses(pauses);
+        throw new AdminError(503, 'The account could not be paused. Try again.');
+      }
+      return {ok: true, pausedUntil: pauses.accounts[input.id].until};
+    });
+  }
+  // Turn accounts back on once their pause ends. Failures retry next time.
+  function resumeExpired() {
+    return serialize(async () => {
+      const pauses = readPauses();
+      const resumed = [];
+      for (const [id, entry] of Object.entries(pauses.accounts)) {
+        if (Date.parse(entry.until) > now() && fs.existsSync(path.join(authDir, id))) continue;
+        try { await resume(id, pauses); resumed.push(id); } catch (_) { /* Retried on the next check. */ }
+      }
+      return resumed;
+    });
+  }
+  return {snapshot, setPermissions, setSync, setEnabled, mine, setVisibility, claimAccount, setPause, resumeExpired};
 }
 
-module.exports = {AdminError, createAdministration, authStateResetter};
+module.exports = {AdminError, createAdministration, authStateResetter, authStatusClient};

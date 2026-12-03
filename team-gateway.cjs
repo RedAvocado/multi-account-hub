@@ -45,7 +45,7 @@ function portalEndpoint(req) {
   try { url = new URL(req.url, 'http://localhost'); } catch (_) { return false; }
   if (url.origin !== 'http://localhost') return false;
   const reads = new Set(['/', '/dittodub-white.svg', '/favicon.svg', '/sign-in', '/oauth/callback', '/oauth/complete', '/portal.css', '/portal.js', '/login-link', '/login-link.js', '/portal/admin', '/portal/usage', '/portal/accounts/mine', '/portal/admin/devices']);
-  const writes = new Set(['/portal/login-link', '/portal/setup-code', '/portal/logout', '/portal/redeem', '/portal/admin', '/portal/admin/access', '/portal/admin/sync', '/portal/claude/start', '/portal/claude/complete', '/portal/claude/cancel', '/portal/claude/status', '/portal/providers/start', '/portal/providers/complete', '/portal/providers/cancel', '/portal/providers/status', '/portal/accounts/sharing', '/portal/admin/devices/revoke']);
+  const writes = new Set(['/portal/login-link', '/portal/setup-code', '/portal/logout', '/portal/redeem', '/portal/admin', '/portal/admin/access', '/portal/admin/sync', '/portal/claude/start', '/portal/claude/complete', '/portal/claude/cancel', '/portal/claude/status', '/portal/providers/start', '/portal/providers/complete', '/portal/providers/cancel', '/portal/providers/status', '/portal/accounts/sharing', '/portal/accounts/pause', '/portal/admin/devices/revoke']);
   return (req.method === 'GET' && reads.has(url.pathname)) || (req.method === 'POST' && writes.has(url.pathname));
 }
 

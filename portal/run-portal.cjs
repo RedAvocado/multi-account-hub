@@ -62,7 +62,13 @@ const server = createPortal({directory, origin, sites, workspaceDomain: hub.port
   oauth, admin, usage, activity, providerConnect, devices,
   notifyDevice: event => enqueueDeviceEvent({directory, hubUrl: origin + '/', ...event})});
 server.listen(18318, '127.0.0.1');
+// Switch paused accounts back on when their time is up, including any that
+// ended while the portal was stopped.
+const resumePaused = () => admin.resumeExpired().catch(error => console.error('Resuming paused accounts failed:', error.message));
+resumePaused();
+const resumeTimer = setInterval(resumePaused, 15000);
 process.once('SIGTERM', () => {
+  clearInterval(resumeTimer);
   providerConnect.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();

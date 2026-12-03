@@ -188,3 +188,11 @@ details[open] summary { margin-bottom: 12px; }
   .people-usage-heading p { margin-top: 2px; }
   .usage-row { gap: 8px; } .usage-reset { font-size: 11px; }
 }
+/* Pause controls: compact inline duration picker and resume button. */
+.pause-controls { margin-top: 8px; }
+.pause-controls select { width: auto; height: 32px; font-size: 13px; background-position: calc(100% - 18px) 13px, calc(100% - 13px) 13px; }
+.pause-controls input[type=datetime-local] { height: 32px; padding: 0 10px; border: 0; border-radius: 10px; background: var(--raised);
+  color: var(--text); font: inherit; font-size: 13px; color-scheme: dark; }
+.pause-card h3 { margin: 0 0 4px; }
+.pause-row { padding: 10px 0 4px; }
+.pause-row .account { cursor: default; padding: 0; }

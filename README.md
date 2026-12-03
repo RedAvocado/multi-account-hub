@@ -465,6 +465,12 @@ whole team, personal accounts still stay with their owners, and new members
 get the same list. Per-person edits (website or `grant`/`revoke`/`set`) are
 refused until it is turned off; turning it off keeps everyone's current accounts.
 
+To take an account out of use for a while, choose a duration under **Pause an
+account** (administrators, for shared accounts) or next to it under **Your
+accounts** (owners). Nobody uses a paused account until the pause ends, when
+the portal switches it back on automatically; **Resume now** ends it early.
+Pauses last up to 30 days and are kept in `account-pauses.json`.
+
 Changes apply to new requests, and requests already streaming may finish. To
 retire an account, set `"disabled": true` in its file in `~/.cli-proxy-api`.
 If a Codex account reports `token_invalidated`, sign it in again.

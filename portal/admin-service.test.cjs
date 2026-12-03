@@ -110,3 +110,73 @@ test('sync keeps every member on one shared account list while personal accounts
     assert.equal((await admin.snapshot()).sync.inSync, false);
   } finally { fs.rmSync(directory, {recursive: true, force: true}); }
 });
+
+test('accounts pause until a set time, resume on request or expiry, and respect ownership', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-admin-pause-'));
+  const authDir = path.join(directory, 'auth'); fs.mkdirSync(authDir);
+  for (const [name, record] of Object.entries({
+    'codex-team.json': {type: 'codex', email: 'team@example.com'},
+    'codex-private.json': {type: 'codex', email: 'jordan@example.net'},
+    'claude-retired.json': {type: 'claude', email: 'old@example.com', disabled: true},
+  })) fs.writeFileSync(path.join(authDir, name), JSON.stringify(record));
+  fs.writeFileSync(path.join(directory, 'account-ownership.json'), JSON.stringify({version: 1, accounts: {
+    'codex-team.json': {owner: 'riley', visibility: 'team'}, 'codex-private.json': {owner: 'jordan', visibility: 'personal'},
+    'claude-retired.json': {owner: 'riley', visibility: 'team'}}}));
+  fs.writeFileSync(path.join(directory, 'gateway-users.json'), JSON.stringify({users: [
+    {name: 'riley', email: 'riley@example.org', enabled: true, role: 'admin', owner: true},
+    {name: 'jordan', email: 'jordan@example.org', enabled: true}, {name: 'sam', email: 'sam@example.org', enabled: true}]}));
+  const config = {enabled: true, users: [{name: 'riley', primary: ['id=codex-team.json'], access: []},
+    {name: 'jordan', primary: ['id=codex-team.json', 'id=codex-private.json'], access: []}, {name: 'sam', primary: ['id=codex-team.json'], access: []}]};
+  const management = async () => structuredClone(config);
+  let clock = Date.parse('2026-12-03T12:00:00Z');
+  const calls = [];
+  let failNext = false;
+  const setAuthDisabled = async (id, disabled) => {
+    if (failNext) { failNext = false; throw new Error('proxy down'); }
+    calls.push([id, disabled]);
+    const file = path.join(authDir, id);
+    fs.writeFileSync(file, JSON.stringify({...JSON.parse(fs.readFileSync(file, 'utf8')), disabled}));
+  };
+  const admin = createAdministration({directory, authDir, management, setAuthDisabled, now: () => clock});
+  const riley = {name: 'riley', email: 'riley@example.org'}, jordan = {name: 'jordan', email: 'jordan@example.org'}, sam = {name: 'sam', email: 'sam@example.org'};
+  const inHours = hours => new Date(clock + hours * 3600000).toISOString();
+  const find = async id => (await admin.snapshot()).accounts.find(account => account.id === id);
+  try {
+    await assert.rejects(admin.setPause(sam, {id: 'codex-team.json', until: inHours(1)}), error => error.status === 403);
+    await assert.rejects(admin.setPause(riley, {id: 'codex-private.json', until: inHours(1)}), error => error.status === 403);
+    await assert.rejects(admin.setPause(riley, {id: 'claude-retired.json', until: inHours(1)}), error => error.status === 404);
+    await assert.rejects(admin.setPause(riley, {id: 'codex-team.json', until: inHours(0)}), error => error.status === 400);
+    await assert.rejects(admin.setPause(riley, {id: 'codex-team.json', until: inHours(31 * 24)}), error => error.status === 400);
+    await assert.rejects(admin.setPause(riley, {id: '../x.json', until: inHours(1)}), error => error.status === 400);
+
+    failNext = true;
+    await assert.rejects(admin.setPause(riley, {id: 'codex-team.json', until: inHours(2)}), error => error.status === 503);
+    assert.equal((await find('codex-team.json')).pausedUntil, null);
+
+    const paused = await admin.setPause(riley, {id: 'codex-team.json', until: inHours(2)});
+    assert.equal(paused.pausedUntil, inHours(2));
+    let account = await find('codex-team.json');
+    assert.deepEqual([account.disabled, account.pausedUntil, account.pausedBy], [false, inHours(2), 'riley']);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(authDir, 'codex-team.json'))).disabled, true);
+    assert.equal((await find('claude-retired.json')).disabled, true);
+
+    await admin.setPause(riley, {id: 'codex-team.json', until: null});
+    account = await find('codex-team.json');
+    assert.deepEqual([account.disabled, account.pausedUntil], [false, null]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(authDir, 'codex-team.json'))).disabled, false);
+
+    await admin.setPause(jordan, {id: 'codex-private.json', until: inHours(1)});
+    await admin.setPause(riley, {id: 'codex-team.json', until: inHours(3)});
+    assert.deepEqual(await admin.resumeExpired(), []);
+    clock += 1.5 * 3600000;
+    assert.deepEqual(await admin.resumeExpired(), ['codex-private.json']);
+    assert.equal((await find('codex-private.json')).pausedUntil, null);
+    assert.equal((await find('codex-team.json')).pausedUntil, inHours(1.5));
+    clock += 2 * 3600000;
+    failNext = true;
+    assert.deepEqual(await admin.resumeExpired(), []);
+    assert.deepEqual(await admin.resumeExpired(), ['codex-team.json']);
+    assert.deepEqual(calls.at(-1), ['codex-team.json', false]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'account-pauses.json'))).accounts, {});
+  } finally { fs.rmSync(directory, {recursive: true, force: true}); }
+});

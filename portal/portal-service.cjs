@@ -396,7 +396,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           return error instanceof ConnectError || error instanceof AdminError ? json(res,error.status,{error:error.message}) : json(res,503,{error:'Provider sign-in is temporarily unavailable.'});
         }
       }
-      if (((req.method==='GET' && url.pathname==='/portal/accounts/mine') || (req.method==='POST' && url.pathname==='/portal/accounts/sharing')) && !url.search) {
+      if (((req.method==='GET' && url.pathname==='/portal/accounts/mine') || (req.method==='POST' && (url.pathname==='/portal/accounts/sharing' || url.pathname==='/portal/accounts/pause'))) && !url.search) {
         const current=session(req);
         if (!current) return json(res,403,{error:'Sign in again.'});
         if (!admin) return json(res,503,{error:'Account settings are temporarily unavailable.'});
@@ -408,6 +408,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
             return json(res,200,data);
           }
           if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res,400,{error:'Invalid request.'});
+          if (url.pathname==='/portal/accounts/pause') return json(res,200,await admin.setPause(current,await readJson(req)));
           return json(res,200,await admin.setVisibility(current,await readJson(req)));
         } catch(error) {return error instanceof AdminError?json(res,error.status,{error:error.message}):json(res,503,{error:'Account settings are temporarily unavailable.'});}
       }

@@ -12,6 +12,49 @@ async function post(path, body) {
   if (!response.ok) throw new Error(data.error || 'Please try again.');
   return data;
 }
+const pauseTime = iso => new Date(iso).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+const PAUSE_CHOICES = [['3600000', '1 hour'], ['10800000', '3 hours'], ['28800000', '8 hours'], ['86400000', '1 day'],
+  ['259200000', '3 days'], ['604800000', '1 week'], ['custom', 'Until a date…']];
+// Pause or resume one account. Pausing switches the account off for everyone
+// until the chosen time; it can be resumed from here at any moment.
+function pauseControls(account, statusNode) {
+  const make = (tag, text, className) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (className) n.className = className; return n; };
+  const name = account.displayName || account.email;
+  const box = make('div', undefined, 'member-actions pause-controls');
+  const send = async (button, until) => {
+    button.disabled = true; statusNode.textContent = '';
+    try {
+      const result = await post('/portal/accounts/pause', {id: account.id, until});
+      statusNode.textContent = result.pausedUntil ? `${name} is paused until ${pauseTime(result.pausedUntil)}.` : `${name} is back on.`;
+      document.dispatchEvent(new Event('hub:accounts-changed'));
+    } catch (error) { statusNode.textContent = error.message; button.disabled = false; }
+  };
+  if (account.pausedUntil) {
+    const ended = Date.parse(account.pausedUntil) <= Date.now();
+    box.append(make('span', ended ? 'Pause ended · switching back on' : `Paused until ${pauseTime(account.pausedUntil)}`, 'badge muted'));
+    const resume = make('button', 'Resume now'); resume.type = 'button';
+    resume.addEventListener('click', () => send(resume, null));
+    box.append(resume);
+    return box;
+  }
+  const choice = make('select'); choice.setAttribute('aria-label', `How long to pause ${name}`);
+  for (const [value, label] of PAUSE_CHOICES) { const option = make('option', label); option.value = value; choice.append(option); }
+  const custom = make('input'); custom.type = 'datetime-local'; custom.hidden = true; custom.setAttribute('aria-label', 'Pause until');
+  const local = ms => { const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16); };
+  choice.addEventListener('change', () => {
+    custom.hidden = choice.value !== 'custom';
+    if (!custom.hidden) { custom.min = local(Date.now() + 2 * 60000); custom.max = local(Date.now() + 30 * 86400000); if (!custom.value) custom.value = local(Date.now() + 86400000); }
+  });
+  const pause = make('button', 'Pause', 'secondary'); pause.type = 'button';
+  pause.addEventListener('click', () => {
+    const until = choice.value === 'custom' ? new Date(custom.value) : new Date(Date.now() + Number(choice.value));
+    if (!Number.isFinite(until.getTime())) { statusNode.textContent = 'Choose when the pause should end.'; return; }
+    if (!confirm(`Pause ${name} until ${pauseTime(until.toISOString())}? Nobody will use it until then.`)) return;
+    send(pause, until.toISOString());
+  });
+  box.append(choice, custom, pause);
+  return box;
+}
 let setupExpiry, setupPrompts;
 document.querySelector('#setup').addEventListener('click', async event => {
   const button = event.currentTarget;
@@ -251,6 +294,7 @@ if (usageList && refreshUsage) {
     if (account.displayName) identity.append(element('p', account.email, 'usage-email'));
     const details = element('div', undefined, 'usage-details');
     if (account.plan) details.append(element('span', account.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
+    if (account.pausedUntil) details.append(element('span', `Paused until ${pauseTime(account.pausedUntil)}`, 'plan-pill'));
     const size = element('span', planSizeLabel(account), `plan-size${account.planSize ? '' : ' unknown'}`);
     size.title = account.planSize
       ? `Relative weekly quota from the provider's published multipliers; ${planBase(account.provider)} = 1×. Used to weight the overall percentage.`
@@ -471,6 +515,7 @@ if (ownedAccounts) {
       if(account.displayName)details.append(element('p',account.email,'note'));
       details.append(element('p',account.visibility==='team'?'Shared with team':account.visibility==='personal'?'Personal · only you':'Custom team access','note'));
       if(account.needsAttention)details.append(element('p','Authentication needs attention. Reconnect this account to restore access.','error'));
+      details.append(pauseControls(account,ownedStatus));
       const controls=element('div',undefined,'member-actions');
       if(reconnectProviderAccount && Object.hasOwn(PROVIDER_NAMES, account.provider)) {
         const reconnect=element('button','Reconnect',account.needsAttention?'':'secondary');reconnect.type='button';
@@ -550,6 +595,7 @@ if (adminList) {
       const identity = account.displayName ? `${account.displayName} (${account.email})` : account.email;
       return `${providerNames[account.provider] || account.provider} · ${identity}${organization}${distinction}`;
     };
+    const pausedNote = account => account.pausedUntil ? ` — paused until ${pauseTime(account.pausedUntil)}` : '';
     const syncOn = data.sync?.enabled === true;
     const syncCard = element('section', undefined, 'member-card sync-card');
     const syncSwitch = element('label', undefined, 'account sync-switch');
@@ -585,8 +631,8 @@ if (adminList) {
       checkbox.checked = holders > 0;
       const everyone = members.length > 0 && holders === members.length;
       checkbox.disabled = !checkbox.checked && !everyone && (account.disabled || account.visibility === 'unmanaged');
-      const note = account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review'
-        : holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '';
+      const note = (account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review'
+        : holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '') + pausedNote(account);
       label.append(checkbox, element('span', accountLabel(account) + note));
       syncForm.append(label);
     }
@@ -607,6 +653,19 @@ if (adminList) {
       } catch (error) { adminStatus.textContent = error.message; syncSave.disabled = false; }
     });
     syncCard.append(syncForm); adminList.append(syncCard);
+    const me = document.querySelector('meta[name=hub-user]')?.content;
+    const pausable = data.accounts.filter(account => !account.disabled && (!account.personal || account.owner === me));
+    if (pausable.length) {
+      const pauseCard = element('section', undefined, 'member-card pause-card');
+      pauseCard.append(element('h3', 'Pause an account'),
+        element('p', 'A paused account is not used by anyone until the time you choose. Resume it here at any time.', 'note'));
+      for (const account of pausable) {
+        const row = element('div', undefined, 'pause-row');
+        row.append(element('p', accountLabel(account), 'account'), pauseControls(account, adminStatus));
+        pauseCard.append(row);
+      }
+      adminList.append(pauseCard);
+    }
     for (const user of data.users) {
       const card = element('section', undefined, 'member-card');
       const header = element('div', undefined, 'member-heading');
@@ -626,7 +685,7 @@ if (adminList) {
         const ownerPersonal = account.personal && account.owner === user.name && checkbox.checked;
         checkbox.disabled = !user.editable || ownerPersonal || (!checkbox.checked && (restricted || account.disabled || account.visibility === 'unmanaged'));
         const accountText = accountLabel(account);
-        const note = restricted ? ` — personal to ${account.owner || 'its owner'}` : account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review' : '';
+        const note = (restricted ? ` — personal to ${account.owner || 'its owner'}` : account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review' : '') + pausedNote(account);
         label.append(checkbox, element('span', accountText + note));
         picker.append(label);
       }
