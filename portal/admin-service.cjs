@@ -115,15 +115,15 @@ function createAdministration({directory, authDir, management = managementClient
       fs.renameSync(temporary, policiesFile);
     } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
-  // When sync is on, every member uses the same shared accounts; each owner
-  // additionally keeps their own personal accounts.
+  // When sync is on (the default), every member uses the same shared accounts;
+  // each owner additionally keeps their own personal accounts.
   function readSync() {
     try {
       const data = JSON.parse(fs.readFileSync(syncFile, 'utf8'));
       if (!data || data.version !== 1 || typeof data.enabled !== 'boolean') throw new Error('invalid sync');
       return data.enabled;
     } catch (error) {
-      if (error.code === 'ENOENT') return false;
+      if (error.code === 'ENOENT') return true;
       throw new AdminError(503, 'Access settings are unavailable.');
     }
   }

@@ -16,6 +16,7 @@ test('personal ownership, sharing, duplicate claims, and reauthentication stay i
   fs.writeFileSync(path.join(directory,'account-ownership.json'),JSON.stringify({version:1,accounts:{'riley.json':{owner:'riley',visibility:'personal'}}}));
   const gateway={users:['riley','jordan','alex'].map(name=>({name,email:`${name}@example.org`,enabled:true,role:name==='alex'?'member':'admin'}))};
   fs.writeFileSync(path.join(directory,'gateway-users.json'),JSON.stringify(gateway));
+  fs.writeFileSync(path.join(directory,'access-sync.json'),JSON.stringify({version:1,enabled:false})); // This test edits members one at a time.
   let config={enabled:true,users:gateway.users.map(u=>({name:u.name,primary:u.name==='riley'?['id=riley.json']:[],access:[], 'api-keys':['synthetic']}))};
   const management=async (method,body)=>{if(method==='PATCH')config={...config,...structuredClone(body)};return structuredClone(config)};
   const admin=createAdministration({directory,authDir,management});

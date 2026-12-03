@@ -36,6 +36,8 @@ test('admin controls preserve user boundaries and reject stale or unsafe assignm
     assert.equal(snapshot.accounts.find(account => account.id === 'claude-work.json').displayName, 'Team Claude');
     assert.equal(snapshot.accounts.find(account => account.id === 'codex-work.json').displayName, '');
     assert.ok(!JSON.stringify(snapshot).includes('SECRET'));
+    fs.writeFileSync(path.join(directory, 'access-sync.json'), JSON.stringify({version: 1, enabled: false}));
+    snapshot = await admin.snapshot();
     const input = (accounts, version = snapshot.version) => ({user: 'jordan', accounts, version});
     await assert.rejects(admin.setPermissions(input(['codex-private.json'])), error => error.status === 403);
     await assert.rejects(admin.setPermissions(input(['claude-disabled.json'])), error => error.status === 400);
@@ -84,7 +86,8 @@ test('sync keeps every member on one shared account list while personal accounts
   const admin = createAdministration({directory, authDir, management});
   try {
     let snapshot = await admin.snapshot();
-    assert.deepEqual(snapshot.sync, {enabled: false, inSync: false});
+    assert.deepEqual(snapshot.sync, {enabled: true, inSync: false});
+    await assert.rejects(admin.setPermissions({user: 'jordan', accounts: [], version: snapshot.version}), error => error.status === 409);
     await assert.rejects(admin.setSync({enabled: true, accounts: ['codex-private.json'], version: snapshot.version}), error => error.status === 403);
     await assert.rejects(admin.setSync({enabled: true, accounts: ['claude-loose.json'], version: snapshot.version}), error => error.status === 403);
     await assert.rejects(admin.setSync({enabled: true, accounts: [], version: 'f'.repeat(64)}), error => error.status === 409);

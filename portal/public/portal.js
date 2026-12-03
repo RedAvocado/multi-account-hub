@@ -582,11 +582,11 @@ if (adminList) {
       const label = element('label', undefined, 'account');
       const checkbox = element('input');
       checkbox.type = 'checkbox'; checkbox.value = account.id;
-      checkbox.checked = syncOn ? holders > 0 && holders === members.length : holders > 0;
+      checkbox.checked = holders > 0;
       const everyone = members.length > 0 && holders === members.length;
       checkbox.disabled = !checkbox.checked && !everyone && (account.disabled || account.visibility === 'unmanaged');
       const note = account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review'
-        : !syncOn && holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '';
+        : holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '';
       label.append(checkbox, element('span', accountLabel(account) + note));
       syncForm.append(label);
     }

@@ -459,8 +459,8 @@ python3 watchdog.py --verbose             # run every check now
 node issue-login-link.cjs alex@example.com # website: one-time sign-in link
 ```
 
-To give every member the same accounts, turn on **Keep everyone on the same
-accounts** under Team access on the website. One checklist then applies to the
+Every member uses the same accounts by default: **Keep everyone on the same
+accounts** under Team access on the website is on. One checklist applies to the
 whole team, personal accounts still stay with their owners, and new members
 get the same list. Per-person edits (website or `grant`/`revoke`/`set`) are
 refused until it is turned off; turning it off keeps everyone's current accounts.

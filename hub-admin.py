@@ -184,11 +184,11 @@ def write_ownership(ownership):
 
 
 def sync_enabled():
-    """True when the website's "same accounts for everyone" switch is on."""
+    """True when the website's "same accounts for everyone" switch is on (the default)."""
     try:
         data = json.loads((BASE / 'access-sync.json').read_text())
     except FileNotFoundError:
-        return False
+        return True
     if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('enabled'), bool):
         raise ValueError('access-sync.json is invalid.')
     return data['enabled']
