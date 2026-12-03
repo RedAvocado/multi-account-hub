@@ -60,3 +60,50 @@ test('admin controls preserve user boundaries and reject stale or unsafe assignm
     await assert.rejects(admin.setEnabled({user: 'jordan', enabled: true, version: snapshot.version}), error => error.status === 400);
   } finally { fs.rmSync(directory, {recursive: true, force: true}); }
 });
+
+test('sync keeps every member on one shared account list while personal accounts stay with owners', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-admin-sync-'));
+  const authDir = path.join(directory, 'auth'); fs.mkdirSync(authDir);
+  for (const [name, record] of Object.entries({
+    'codex-team.json': {type: 'codex', email: 'team@example.com'},
+    'claude-team.json': {type: 'claude', email: 'team@example.com'},
+    'codex-private.json': {type: 'codex', email: 'riley@example.net'},
+    'claude-loose.json': {type: 'claude', email: 'loose@example.com'},
+  })) fs.writeFileSync(path.join(authDir, name), JSON.stringify(record));
+  fs.writeFileSync(path.join(directory, 'account-ownership.json'), JSON.stringify({version: 1, accounts: {
+    'codex-team.json': {owner: 'riley', visibility: 'team'}, 'claude-team.json': {owner: 'riley', visibility: 'custom'},
+    'codex-private.json': {owner: 'riley', visibility: 'personal'}}}));
+  fs.writeFileSync(path.join(directory, 'gateway-users.json'), JSON.stringify({users: [
+    {name: 'riley', email: 'riley@example.org', enabled: true, role: 'admin', owner: true},
+    {name: 'jordan', email: 'jordan@example.org', enabled: true}, {name: 'sam', email: 'sam@example.org', enabled: true}]}));
+  let config = {enabled: true, users: [
+    {name: 'riley', primary: ['id=codex-private.json', 'id=codex-team.json'], access: []},
+    {name: 'jordan', primary: ['id=codex-team.json', 'id=claude-team.json'], access: []},
+    {name: 'sam', primary: [], access: ['id=claude-team.json']}]};
+  const management = async (method, body) => { if (method === 'PATCH') config = {...config, ...structuredClone(body)}; return structuredClone(config); };
+  const admin = createAdministration({directory, authDir, management});
+  try {
+    let snapshot = await admin.snapshot();
+    assert.deepEqual(snapshot.sync, {enabled: false, inSync: false});
+    await assert.rejects(admin.setSync({enabled: true, accounts: ['codex-private.json'], version: snapshot.version}), error => error.status === 403);
+    await assert.rejects(admin.setSync({enabled: true, accounts: ['claude-loose.json'], version: snapshot.version}), error => error.status === 403);
+    await assert.rejects(admin.setSync({enabled: true, accounts: [], version: 'f'.repeat(64)}), error => error.status === 409);
+    await admin.setSync({enabled: true, accounts: ['codex-team.json', 'claude-team.json'], version: snapshot.version});
+    const routes = Object.fromEntries(config.users.map(user => [user.name, [...user.primary].sort()]));
+    assert.deepEqual(routes, {
+      riley: ['id=claude-team.json', 'id=codex-private.json', 'id=codex-team.json'],
+      jordan: ['id=claude-team.json', 'id=codex-team.json'], sam: ['id=claude-team.json', 'id=codex-team.json']});
+    assert.ok(config.users.every(user => user.access.length === 0));
+    snapshot = await admin.snapshot();
+    assert.deepEqual(snapshot.sync, {enabled: true, inSync: true});
+    await assert.rejects(admin.setPermissions({user: 'jordan', accounts: [], version: snapshot.version}), error => error.status === 409);
+    await admin.setSync({enabled: true, accounts: ['claude-team.json'], version: snapshot.version});
+    assert.deepEqual(config.users.map(user => user.primary.sort()), [['id=claude-team.json', 'id=codex-private.json'], ['id=claude-team.json'], ['id=claude-team.json']]);
+    snapshot = await admin.snapshot();
+    await admin.setSync({enabled: false, version: snapshot.version});
+    snapshot = await admin.snapshot();
+    assert.equal(snapshot.sync.enabled, false);
+    await admin.setPermissions({user: 'jordan', accounts: ['codex-team.json'], version: snapshot.version});
+    assert.equal((await admin.snapshot()).sync.inSync, false);
+  } finally { fs.rmSync(directory, {recursive: true, force: true}); }
+});

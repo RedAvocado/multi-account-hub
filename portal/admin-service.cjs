@@ -87,6 +87,7 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
 function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir)}) {
   const usersFile = path.join(directory, 'gateway-users.json');
   const policiesFile = path.join(directory, 'account-ownership.json');
+  const syncFile = path.join(directory, 'access-sync.json');
   let queue = Promise.resolve();
   const serialize = action => {
     const result = queue.then(action);
@@ -112,6 +113,25 @@ function createAdministration({directory, authDir, management = managementClient
     try {
       fs.writeFileSync(temporary, JSON.stringify(policies, null, 2) + '\n', {mode:0o600,flag:'wx'});
       fs.renameSync(temporary, policiesFile);
+    } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  }
+  // When sync is on, every member uses the same shared accounts; each owner
+  // additionally keeps their own personal accounts.
+  function readSync() {
+    try {
+      const data = JSON.parse(fs.readFileSync(syncFile, 'utf8'));
+      if (!data || data.version !== 1 || typeof data.enabled !== 'boolean') throw new Error('invalid sync');
+      return data.enabled;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw new AdminError(503, 'Access settings are unavailable.');
+    }
+  }
+  function writeSync(enabled) {
+    const temporary = path.join(directory, `.access-sync-${crypto.randomBytes(16).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify({version: 1, enabled}, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+      fs.renameSync(temporary, syncFile);
     } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
   function readAccounts() {
@@ -169,7 +189,10 @@ function createAdministration({directory, authDir, management = managementClient
     if (rules.some(rule => typeof rule !== 'string' || !rule.startsWith('id='))) return null;
     return [...new Set(rules.map(rule => rule.slice(3)))];
   }
-  function version(config, gateway) { return crypto.createHash('sha256').update(JSON.stringify([config.users, gateway])).digest('hex'); }
+  function version(config, gateway, sync = readSync()) { return crypto.createHash('sha256').update(JSON.stringify([config.users, gateway, sync])).digest('hex'); }
+  // Shared (non-personal) accounts a member holds. Personal accounts never
+  // take part in sync: they stay with their owner only.
+  const sharedIds = (ids, accounts) => ids.filter(id => !accounts.find(account => account.id === id)?.personal);
 
   async function snapshot() {
     const [config, accounts, gateway] = await Promise.all([management('GET'), Promise.resolve().then(readAccounts), Promise.resolve().then(gatewayUsers)]);
@@ -182,7 +205,9 @@ function createAdministration({directory, authDir, management = managementClient
       const editable = selected !== null && selected.every(id => knownIds.has(id));
       return {...user, accounts: selected ?? [], editable};
     });
-    return {version: version(config, gateway), accounts, users};
+    const sets = users.map(user => JSON.stringify(sharedIds(user.accounts, accounts).sort()));
+    const sync = {enabled: readSync(), inSync: users.every(user => user.editable) && new Set(sets).size <= 1};
+    return {version: version(config, gateway, sync.enabled), accounts, users, sync};
   }
 
   function setPermissions(input) {
@@ -201,6 +226,7 @@ function createAdministration({directory, authDir, management = managementClient
       const targets = gateway.filter(user => user.name === input.user);
       const configs = config.users.filter(user => user.name === input.user);
       if (targets.length !== 1 || configs.length !== 1) throw new AdminError(404, 'Team member not found.');
+      if (readSync()) throw new AdminError(409, 'Everyone shares one account list. Turn off sync to edit one person.');
       const previous = selectedIds(configs[0]);
       if (previous === null || previous.some(id => !accounts.some(account => account.id === id))) {
         throw new AdminError(409, 'This member has an unrecognized account rule; use the administrator tool to review it.');
@@ -221,6 +247,55 @@ function createAdministration({directory, authDir, management = managementClient
       configs[0].primary = input.accounts.map(id => 'id=' + id);
       configs[0].access = [];
       await management('PATCH', {users: config.users});
+      return {ok: true};
+    });
+  }
+  // Turn sync on with one account list for everyone, or turn it off and keep
+  // each member's current accounts for individual editing.
+  function setSync(input) {
+    return serialize(async () => {
+      const keys = Object.keys(input || {}).sort().join(',');
+      if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.enabled !== 'boolean' ||
+          keys !== (input.enabled ? 'accounts,enabled,version' : 'enabled,version') ||
+          typeof input.version !== 'string' || !/^[a-f0-9]{64}$/.test(input.version) ||
+          (input.enabled && (!Array.isArray(input.accounts) || input.accounts.length > 1000 ||
+            input.accounts.some(id => typeof id !== 'string' || id.length > 255) || new Set(input.accounts).size !== input.accounts.length))) {
+        throw new AdminError(400, 'Invalid account selection.');
+      }
+      const [config, accounts, gateway] = await Promise.all([management('GET'), Promise.resolve().then(readAccounts), Promise.resolve().then(gatewayUsers)]);
+      validateConfig(config);
+      if (version(config, gateway) !== input.version) throw new AdminError(409, 'Access changed elsewhere. Refresh and try again.');
+      if (!input.enabled) { writeSync(false); return {ok: true}; }
+      const names = new Set(gateway.map(user => user.name));
+      if (config.users.length !== names.size || [...names].some(name => config.users.filter(user => user.name === name).length !== 1)) {
+        throw new AdminError(409, 'Account routing needs administrator review.');
+      }
+      const previous = new Map();
+      for (const user of config.users) {
+        const ids = selectedIds(user);
+        if (ids === null || ids.some(id => !accounts.some(account => account.id === id))) {
+          throw new AdminError(409, `${user.name} has an unrecognized account rule; use the administrator tool to review it.`);
+        }
+        previous.set(user.name, ids);
+      }
+      for (const id of input.accounts) {
+        const account = accounts.find(candidate => candidate.id === id);
+        if (!account) throw new AdminError(400, 'An account is no longer available.');
+        if (account.personal) throw new AdminError(403, 'A personal account stays with its owner and cannot be shared with everyone.');
+        const newlyAssigned = [...previous.values()].some(ids => !ids.includes(id));
+        if (newlyAssigned && account.disabled) throw new AdminError(400, 'A disabled account cannot be newly assigned.');
+        if (newlyAssigned && account.visibility === 'unmanaged') throw new AdminError(403, 'Account ownership must be established before granting access.');
+      }
+      for (const user of config.users) {
+        const personal = previous.get(user.name).filter(id => {
+          const account = accounts.find(candidate => candidate.id === id);
+          return account.personal && account.owner === user.name;
+        });
+        user.primary = [...new Set([...input.accounts, ...personal])].map(id => 'id=' + id);
+        user.access = [];
+      }
+      await management('PATCH', {users: config.users});
+      writeSync(true);
       return {ok: true};
     });
   }
@@ -382,7 +457,7 @@ function createAdministration({directory, authDir, management = managementClient
       return {id,email:record.email,assigned:true};
     });
   }
-  return {snapshot, setPermissions, setEnabled, mine, setVisibility, claimAccount};
+  return {snapshot, setPermissions, setSync, setEnabled, mine, setVisibility, claimAccount};
 }
 
 module.exports = {AdminError, createAdministration, authStateResetter};

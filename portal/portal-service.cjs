@@ -446,7 +446,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           devices.revoke(input.id); return json(res,200,{ok:true});
         } catch (_) {return json(res,503,{error:'Computer details are temporarily unavailable.'});}
       }
-      if ((req.method === 'GET' || req.method === 'POST') && (url.pathname === '/portal/admin' || url.pathname === '/portal/admin/access') && !url.search) {
+      if ((req.method === 'GET' || req.method === 'POST') && (url.pathname === '/portal/admin' || url.pathname === '/portal/admin/access' || url.pathname === '/portal/admin/sync') && !url.search) {
         const current = session(req);
         if (!current || !current.isAdmin) return json(res, 403, {error: 'Administrator access is required.'});
         if (!admin) return json(res, 503, {error: 'Account management is temporarily unavailable.'});
@@ -456,7 +456,8 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           if (req.method !== 'POST') return json(res, 404, {error: 'Not found.'});
           if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res, 400, {error: 'Invalid request.'});
           const input = await readJson(req);
-          return json(res, 200, await (url.pathname === '/portal/admin' ? admin.setPermissions(input) : admin.setEnabled(input, current)));
+          return json(res, 200, await (url.pathname === '/portal/admin' ? admin.setPermissions(input)
+            : url.pathname === '/portal/admin/sync' ? admin.setSync(input) : admin.setEnabled(input, current)));
         } catch (error) {
           return error instanceof AdminError ? json(res, error.status, {error: error.message}) : json(res, 503, {error: 'Account management is temporarily unavailable.'});
         }

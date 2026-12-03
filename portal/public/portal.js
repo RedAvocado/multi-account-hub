@@ -541,6 +541,72 @@ if (adminList) {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Access settings are unavailable.');
     adminList.replaceChildren();
+    const accountLabel = account => {
+      const activeDuplicates = data.accounts.filter(other => other.provider === account.provider && other.email === account.email && !other.disabled);
+      const sameActiveEmail = !account.disabled && activeDuplicates.length > 1;
+      const defaultOrganization = `${account.email}'s organization`;
+      const organization = account.organization && account.organization.toLowerCase() !== defaultOrganization.toLowerCase() ? ` (${account.organization})` : '';
+      const distinction = sameActiveEmail ? ` · Account ${activeDuplicates.findIndex(other => other.id === account.id) + 1}` : '';
+      const identity = account.displayName ? `${account.displayName} (${account.email})` : account.email;
+      return `${providerNames[account.provider] || account.provider} · ${identity}${organization}${distinction}`;
+    };
+    const syncOn = data.sync?.enabled === true;
+    const syncCard = element('section', undefined, 'member-card sync-card');
+    const syncSwitch = element('label', undefined, 'account sync-switch');
+    const syncToggle = element('input'); syncToggle.type = 'checkbox'; syncToggle.checked = syncOn;
+    syncSwitch.append(syncToggle, element('span', 'Keep everyone on the same accounts'));
+    syncCard.append(syncSwitch);
+    const syncForm = element('form'); syncForm.hidden = !syncOn;
+    const showSyncForm = on => {
+      syncForm.hidden = !on;
+      for (const node of adminList.querySelectorAll('.member-accounts')) node.hidden = on;
+    };
+    syncToggle.addEventListener('change', async () => {
+      adminStatus.textContent = '';
+      if (syncToggle.checked) { showSyncForm(true); syncForm.querySelector('button[type="submit"]')?.focus(); return; }
+      if (!syncOn) { showSyncForm(false); return; }
+      syncToggle.disabled = true;
+      try {
+        await post('/portal/admin/sync', {enabled: false, version: data.version});
+        await loadAccess(); adminStatus.textContent = 'Sync is off. Each person keeps their current accounts and can be edited separately.';
+      } catch (error) { adminStatus.textContent = error.message; syncToggle.checked = true; syncToggle.disabled = false; }
+    });
+    const members = data.users.filter(user => user.editable);
+    const shared = data.accounts.filter(account => !account.personal);
+    syncForm.append(element('p', syncOn
+      ? 'These accounts are used by every team member. Personal accounts stay with their owners.'
+      : 'Choose the accounts every team member will use, then save. Personal accounts stay with their owners.', 'note'));
+    if (syncOn && data.sync.inSync === false) syncForm.append(element('p', 'Some members have drifted from the shared list. Save to bring everyone back in line.', 'error'));
+    for (const account of shared) {
+      const holders = members.filter(user => user.accounts.includes(account.id)).length;
+      const label = element('label', undefined, 'account');
+      const checkbox = element('input');
+      checkbox.type = 'checkbox'; checkbox.value = account.id;
+      checkbox.checked = syncOn ? holders > 0 && holders === members.length : holders > 0;
+      const everyone = members.length > 0 && holders === members.length;
+      checkbox.disabled = !checkbox.checked && !everyone && (account.disabled || account.visibility === 'unmanaged');
+      const note = account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review'
+        : !syncOn && holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '';
+      label.append(checkbox, element('span', accountLabel(account) + note));
+      syncForm.append(label);
+    }
+    if (!shared.length) syncForm.append(element('p', 'No shared accounts are connected.'));
+    const personalCount = data.accounts.filter(account => account.personal && !account.disabled).length;
+    if (personalCount) syncForm.append(element('p', `${personalCount} personal account${personalCount === 1 ? '' : 's'} not listed: each is used only by its owner.`, 'note'));
+    const syncActions = element('div', undefined, 'member-actions');
+    const syncSave = element('button', syncOn ? 'Save for everyone' : 'Turn on and save for everyone'); syncSave.type = 'submit';
+    syncSave.disabled = members.length !== data.users.length;
+    if (syncSave.disabled) syncForm.append(element('p', 'A member has an unrecognized account rule; review it with the administrator tool first.', 'error'));
+    syncActions.append(syncSave); syncForm.append(syncActions);
+    syncForm.addEventListener('submit', async event => {
+      event.preventDefault(); syncSave.disabled = true; adminStatus.textContent = '';
+      const accounts = [...syncForm.querySelectorAll('input[type="checkbox"]')].filter(input => input.checked).map(input => input.value);
+      try {
+        await post('/portal/admin/sync', {enabled: true, accounts, version: data.version});
+        await loadAccess(); adminStatus.textContent = 'Everyone now uses the same accounts.';
+      } catch (error) { adminStatus.textContent = error.message; syncSave.disabled = false; }
+    });
+    syncCard.append(syncForm); adminList.append(syncCard);
     for (const user of data.users) {
       const card = element('section', undefined, 'member-card');
       const header = element('div', undefined, 'member-heading');
@@ -550,6 +616,7 @@ if (adminList) {
       header.append(details, element('span', (user.owner ? 'Owner · ' : user.role === 'admin' ? 'Admin · ' : '') + (user.enabled ? 'Active' : 'Access off'), user.enabled ? 'badge' : 'badge muted'));
       card.append(header);
       const form = element('form');
+      const picker = element('div', undefined, 'member-accounts'); picker.hidden = syncOn;
       const selected = new Set(user.accounts);
       for (const account of data.accounts) {
         const label = element('label', undefined, 'account');
@@ -558,22 +625,18 @@ if (adminList) {
         const restricted = account.personal && account.owner !== user.name;
         const ownerPersonal = account.personal && account.owner === user.name && checkbox.checked;
         checkbox.disabled = !user.editable || ownerPersonal || (!checkbox.checked && (restricted || account.disabled || account.visibility === 'unmanaged'));
-        const activeDuplicates = data.accounts.filter(other => other.provider === account.provider && other.email === account.email && !other.disabled);
-        const sameActiveEmail = !account.disabled && activeDuplicates.length > 1;
-        const defaultOrganization = `${account.email}'s organization`;
-        const organization = account.organization && account.organization.toLowerCase() !== defaultOrganization.toLowerCase() ? ` (${account.organization})` : '';
-        const distinction = sameActiveEmail ? ` · Account ${activeDuplicates.findIndex(other => other.id === account.id) + 1}` : '';
-        const identity = account.displayName ? `${account.displayName} (${account.email})` : account.email;
-        const accountText = `${providerNames[account.provider] || account.provider} · ${identity}${organization}${distinction}`;
+        const accountText = accountLabel(account);
         const note = restricted ? ` — personal to ${account.owner || 'its owner'}` : account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review' : '';
         label.append(checkbox, element('span', accountText + note));
-        form.append(label);
+        picker.append(label);
       }
-      if (!data.accounts.length) form.append(element('p', 'No provider accounts are connected.'));
+      if (!data.accounts.length) picker.append(element('p', 'No provider accounts are connected.'));
       if (!user.editable) form.append(element('p', 'This member has an unrecognized account rule; review it with the administrator tool.', 'error'));
       const actions = element('div', undefined, 'member-actions');
       const save = element('button', 'Save accounts'); save.type = 'submit'; save.disabled = !user.editable;
-      actions.append(save);
+      const saveWrap = element('span', undefined, 'member-accounts'); saveWrap.hidden = syncOn; saveWrap.append(save);
+      form.append(picker);
+      actions.append(saveWrap);
       if (!user.owner && user.name !== document.querySelector('meta[name=hub-user]')?.content) {
         const toggle = element('button', user.enabled ? 'Disable access' : 'Restore access', 'secondary');
         toggle.type = 'button';
@@ -589,7 +652,8 @@ if (adminList) {
       form.append(actions);
       form.addEventListener('submit', async event => {
         event.preventDefault(); save.disabled = true; adminStatus.textContent = '';
-        const accounts = [...form.querySelectorAll('input[type="checkbox"]')].filter(input => input.checked).map(input => input.value);
+        if (syncOn) return;
+        const accounts = [...picker.querySelectorAll('input[type="checkbox"]')].filter(input => input.checked).map(input => input.value);
         try {
           await post('/portal/admin', {user: user.name, accounts, version: data.version});
           await loadAccess(); adminStatus.textContent = `${name}'s accounts were updated.`;

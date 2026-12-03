@@ -183,6 +183,25 @@ def write_ownership(ownership):
         if os.path.exists(tmp): os.unlink(tmp)
 
 
+def sync_enabled():
+    """True when the website's "same accounts for everyone" switch is on."""
+    try:
+        data = json.loads((BASE / 'access-sync.json').read_text())
+    except FileNotFoundError:
+        return False
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('enabled'), bool):
+        raise ValueError('access-sync.json is invalid.')
+    return data['enabled']
+
+
+def synced_shared_ids(config):
+    """The shared (non-personal) accounts everyone uses while sync is on."""
+    personal = {i for i, p in read_ownership()['accounts'].items() if isinstance(p, dict) and p.get('visibility') == 'personal'}
+    for u in config['users']:
+        return sorted({r[3:] for r in u.get('primary', []) + u.get('access', []) if r.startswith('id=')} - personal)
+    return []
+
+
 def add_member(gateway, name, email, admin):
     """Create a member with a private routing key; team-shared accounts are granted automatically."""
     email = email.strip().lower()
@@ -199,6 +218,8 @@ def add_member(gateway, name, email, admin):
         raise ValueError('The router already has a member with that name; review it first.')
     shared = sorted(account_id for account_id, policy in read_ownership()['accounts'].items()
                     if isinstance(policy, dict) and policy.get('visibility') == 'team' and (AUTH_DIR / account_id).is_file())
+    if sync_enabled():
+        shared = synced_shared_ids(config)
     keys_dir = BASE / 'team-keys'
     keys_dir.mkdir(mode=0o700, exist_ok=True)
     key = secrets.token_urlsafe(32)
@@ -382,6 +403,8 @@ def main():
         write_gateway(gateway)
         print(f"{gw['name']} access enabled.")
         return
+    if sync_enabled():
+        raise ValueError('Everyone shares one account list. Turn off "Keep everyone on the same accounts" on the website to edit one person.')
     selected = [resolve_account(value, lookup, allow_disabled=args.command == 'revoke') for value in args.accounts]
     check_ownership(gw, args.command, selected)
     update_permissions(u, args.command, selected)
