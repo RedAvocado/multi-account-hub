@@ -19,6 +19,9 @@ TimeoutStopSec=15
 LimitNOFILE=32768
 UMask=0077
 NoNewPrivileges=yes
+# No core dumps: memory holds keys.
+LimitCORE=0
+UnsetEnvironment=SSH_AUTH_SOCK
 StandardOutput=null
 StandardError=journal
 

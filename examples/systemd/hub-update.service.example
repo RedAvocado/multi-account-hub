@@ -10,3 +10,8 @@ ExecStart=__NODE__ %h/.local/share/cliproxy-hub/deploy/hub-deploy.cjs update
 Nice=10
 UMask=0077
 NoNewPrivileges=yes
+# No core dumps: memory holds keys.
+LimitCORE=0
+UnsetEnvironment=SSH_AUTH_SOCK
+# A check that hangs must not stop later ones.
+TimeoutStartSec=15min

@@ -64,6 +64,8 @@ function start() {
   const worker = cluster.fork({HUB_SUPERVISED: '1'});
   worker.hub = {ready: false, generation: generation + 1};
   worker.on('exit', () => exited(worker));
+  // A message to a worker that has just exited fails here, not at the call.
+  worker.on('error', () => {});
   return worker;
 }
 
@@ -79,31 +81,41 @@ function ready(worker) {
   });
 }
 
+const live = worker => Boolean(worker) && !worker.isDead();
+
 function retire(worker) {
+  if (!live(worker)) return;
   draining.add(worker);
-  try { worker.send({hub: 'drain', deadlineMs: drainDeadlineMs, idleMs: drainIdleMs}); } catch (_) {}
+  try { worker.send({hub: 'drain', deadlineMs: drainDeadlineMs, idleMs: drainIdleMs}, () => {}); } catch (_) {}
   // A worker that has not finished well past its deadline is stopped.
   setTimeout(() => { if (draining.has(worker)) worker.process.kill('SIGKILL'); }, drainDeadlineMs + 15000).unref();
 }
 
 function stopNow(worker, graceMs = 10000) {
   return new Promise(resolve => {
-    if (!worker || worker.isDead()) return resolve();
+    if (!live(worker)) return resolve();
     const timer = setTimeout(() => worker.process.kill('SIGKILL'), graceMs);
     worker.once('exit', () => { clearTimeout(timer); resolve(); });
     worker.process.kill('SIGTERM');
   });
 }
 
+// Start a worker soon if none is serving, backing off while it keeps failing.
+function recover() {
+  if (stopping) return;
+  writeStatus('restarting');
+  setTimeout(() => { if (!stopping && !live(current) && !busy) { current = null; void bringUp(); } }, backoff);
+  backoff = Math.min(backoff * 2, 30000);
+}
+
 function exited(worker) {
   draining.delete(worker);
-  if (worker === current && !stopping && !busy) {
-    // The serving worker died on its own: bring it back, backing off if it keeps failing.
+  if (worker === current) {
+    // The serving worker died. A start or reload in progress deals with it
+    // when it finishes; otherwise bring a new one up now.
     current = null;
-    writeStatus('restarting');
-    setTimeout(() => { if (!stopping && !current && !busy) void bringUp(); }, backoff);
-    backoff = Math.min(backoff * 2, 30000);
-  } else if (!stopping) writeStatus(current ? 'serving' : 'restarting');
+    if (!busy) recover();
+  } else if (!stopping) writeStatus(live(current) ? 'serving' : 'restarting');
 }
 
 async function bringUp() {
@@ -115,13 +127,11 @@ async function bringUp() {
   const ok = await ready(worker);
   busy = false;
   if (stopping) return;
-  if (ok) { generation = worker.hub.generation; backoff = 1000; writeStatus('serving'); }
-  else if (current === worker) {
-    if (!worker.isDead()) worker.process.kill('SIGKILL');
-    current = null;
-    writeStatus('restarting');
-    setTimeout(() => { if (!stopping && !current && !busy) void bringUp(); }, backoff);
-    backoff = Math.min(backoff * 2, 30000);
+  if (ok && live(worker)) { current = worker; generation = worker.hub.generation; backoff = 1000; writeStatus('serving'); }
+  else {
+    if (live(worker)) worker.process.kill('SIGKILL');
+    if (current === worker) current = null;
+    recover();
   }
   if (pending) { pending = false; void reload(); }
 }
@@ -129,36 +139,36 @@ async function bringUp() {
 async function reload() {
   if (stopping) return;
   if (busy) { pending = true; return; }
-  if (!current) return void bringUp();
+  if (!live(current)) { current = null; return void bringUp(); }
   busy = true;
   const at = new Date().toISOString();
   const blue = current;
   writeStatus('reloading');
-  let ok;
+  let ok, error = null;
   if (APPS[app].listens) {
     // Blue-green: the new worker listens beside the old one before the old one drains.
     const green = start();
-    ok = await ready(green);
+    ok = await ready(green) && live(green);
     if (ok) { current = green; generation = green.hub.generation; retire(blue); }
-    else if (!green.isDead()) green.process.kill('SIGKILL');
+    else {
+      if (live(green)) green.process.kill('SIGKILL');
+      error = live(blue) ? 'The new worker did not start; the previous one is still serving.' : 'The new worker did not start.';
+    }
   } else {
     // A background singleton: never two at once.
     current = null;
     await stopNow(blue);
     const next = start();
     current = next;
-    ok = await ready(next);
+    ok = await ready(next) && live(next);
     if (ok) generation = next.hub.generation;
+    else { error = 'The new worker did not stay up.'; if (live(next)) next.process.kill('SIGKILL'); }
   }
   busy = false;
-  lastReload = {at, ok, generation, error: ok ? null : 'The new worker did not start; the previous one is still serving.'};
-  if (!ok && !APPS[app].listens) {
-    lastReload.error = 'The new worker did not stay up.';
-    if (current && current.isDead()) current = null;
-    if (!current) setTimeout(() => { if (!stopping && !current && !busy) void bringUp(); }, backoff);
-  }
+  lastReload = {at, ok, generation, error};
   if (stopping) return;
-  writeStatus(current ? 'serving' : 'restarting');
+  // Whatever happened above, never sit without a worker.
+  if (live(current)) writeStatus('serving'); else { current = null; recover(); }
   if (pending) { pending = false; void reload(); }
 }
 
@@ -172,6 +182,9 @@ async function stop() {
   process.exit(0);
 }
 
+// One bad moment must not take the port, and everyone's traffic, down with it.
+process.on('uncaughtException', error => { try { console.error('hub-supervisor:', error?.stack || error); } catch (_) {} });
+process.on('unhandledRejection', error => { try { console.error('hub-supervisor:', error?.stack || error); } catch (_) {} });
 // The supervisor must outlive its workers, including a moment with none.
 setInterval(() => {}, 60 * 60 * 1000);
 process.on('SIGHUP', () => void reload());

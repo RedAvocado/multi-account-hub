@@ -10,6 +10,9 @@ Restart=always
 RestartSec=5
 UMask=0077
 NoNewPrivileges=yes
+# No core dumps: memory holds keys.
+LimitCORE=0
+UnsetEnvironment=SSH_AUTH_SOCK
 
 [Install]
 WantedBy=default.target

@@ -49,7 +49,10 @@ function run(command, args, options = {}) {
   if (result.status !== 0) throw new DeployError(`${command} ${args.slice(0, 3).join(' ')} failed: ${(result.stderr || result.stdout || '').trim().slice(-400)}`);
   return (result.stdout || '').trim();
 }
-const git = (args, options) => run('git', ['-C', codeDirectory, ...args], options);
+// Git reads only this repository's own settings, never the account's or the machine's.
+const gitEnv = {...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
+const git = (args, options) => run('git', ['-C', codeDirectory, ...args], {env: gitEnv, ...options});
+const gitOk = args => spawnSync('git', ['-C', codeDirectory, ...args], {env: gitEnv, encoding: 'utf8', timeout: 60000}).status === 0;
 
 function readState() {
   try {
@@ -93,12 +96,18 @@ function probe(port, target) {
   });
 }
 
-// Start the gateway from `root` on a spare port, against the hub's real
-// settings, and make sure it answers the way a healthy gateway does.
-async function bootCheck(root) {
+// Code being checked gets a bare environment and a stand-in home, never the
+// hub's keys or sign-ins: it has not been accepted yet.
+const checkEnv = home => ({PATH: process.env.PATH || '', HOME: home, LANG: 'C', TMPDIR: home});
+
+// Start the gateway from `root` on a spare port, with this hub's address
+// settings and no members, and make sure it answers the way a healthy one does.
+async function bootCheck(root, sandbox) {
   const port = await freePort();
+  fs.copyFileSync(path.join(stateDirectory, 'hub.json'), path.join(sandbox, 'hub.json'));
+  fs.writeFileSync(path.join(sandbox, 'gateway-users.json'), '{"users": []}\n');
   const child = spawn(process.execPath, [path.join(root, 'team-gateway.cjs')], {stdio: ['ignore', 'ignore', 'pipe'],
-    env: {...process.env, HUB_GATEWAY_DIR: stateDirectory, HUB_CODE_DIR: root, HUB_GATEWAY_PORT: String(port)}});
+    env: {...checkEnv(sandbox), HUB_GATEWAY_DIR: sandbox, HUB_CODE_DIR: root, HUB_GATEWAY_PORT: String(port), HUB_BACKEND_PORT: '9'}});
   let stderr = '', exited = null;
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000); });
   child.on('exit', code => { exited = code; });
@@ -108,6 +117,9 @@ async function bootCheck(root) {
       if (await probe(port, '/setup-provider-hub.sh') === 200) {
         const unauthenticated = await probe(port, '/v1/models');
         if (unauthenticated !== 401) throw new DeployError(`The gateway answered ${unauthenticated} to a request without a key; expected 401.`);
+        // Had something else answered on that port, the gateway itself would have failed to start.
+        await pause(200);
+        if (exited !== null) throw new DeployError('The gateway did not keep running.');
         return;
       }
     }
@@ -116,19 +128,24 @@ async function bootCheck(root) {
 }
 
 async function preflight(root) {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-check-'));
+  try { await checks(root, sandbox); } finally { fs.rmSync(sandbox, {recursive: true, force: true}); }
+}
+
+async function checks(root, sandbox) {
   const files = sourceFiles(root);
   if (!files.includes('team-gateway.cjs')) throw new DeployError('team-gateway.cjs is missing.');
   for (const file of files) {
-    const result = spawnSync(process.execPath, ['--check', path.join(root, file)], {encoding: 'utf8'});
+    const result = spawnSync(process.execPath, ['--check', path.join(root, file)], {encoding: 'utf8', timeout: 60000, env: checkEnv(sandbox)});
     if (result.status !== 0) throw new DeployError(`${file} does not parse: ${(result.stderr || '').trim().split('\n').slice(0, 4).join(' ')}`);
   }
   // Every module the services load must load. Entry points and tools are started, not loaded.
   const entry = name => /(^|\/)(run-[a-z-]+|team-gateway|hub-supervisor|hub-deploy|hub-workers|issue-login-link)\.cjs$/.test(name) || name.endsWith('.test.cjs');
   const modules = files.filter(file => !entry(file));
   const loader = `for (const file of ${JSON.stringify(modules)}) { try { require(require('node:path').join(${JSON.stringify(root)}, file)); } catch (error) { console.error(file + ': ' + error.message); process.exit(1); } }`;
-  const loaded = spawnSync(process.execPath, ['-e', loader], {encoding: 'utf8', cwd: root});
-  if (loaded.status !== 0) throw new DeployError(`A module does not load: ${(loaded.stderr || '').trim().split('\n').slice(-2).join(' ')}`);
-  await bootCheck(root);
+  const loaded = spawnSync(process.execPath, ['-e', loader + ' process.exit(0);'], {encoding: 'utf8', cwd: root, timeout: 60000, env: checkEnv(sandbox)});
+  if (loaded.status !== 0) throw new DeployError(`A module does not load: ${(loaded.stderr || '').trim().split('\n').slice(-2).join(' ') || 'it did not finish loading.'}`);
+  await bootCheck(root, sandbox);
 }
 
 // ---- supervisors --------------------------------------------------------------
@@ -138,7 +155,7 @@ function supervisor(app) {
   try { status = JSON.parse(fs.readFileSync(path.join(runDirectory, `${app}.json`), 'utf8')); } catch (_) { return null; }
   if (!Number.isInteger(status?.pid)) return null;
   // Make sure the recorded process really is this hub's supervisor.
-  const command = spawnSync('ps', ['-p', String(status.pid), '-o', 'command='], {encoding: 'utf8'}).stdout || '';
+  const command = spawnSync('ps', ['-p', String(status.pid), '-o', 'command='], {encoding: 'utf8', timeout: 10000}).stdout || '';
   return command.includes('hub-supervisor.cjs') && command.trim().endsWith(app) ? status : null;
 }
 
@@ -223,23 +240,30 @@ async function update() {
       throw error;
     };
     // Only ever move forward along the branch, from a folder nobody has edited.
-    if (spawnSync('git', ['-C', codeDirectory, 'merge-base', '--is-ancestor', head, target]).status !== 0) refuse('it does not continue from the commit now running.', 'hub');
+    if (!gitOk(['merge-base', '--is-ancestor', head, target])) refuse('it does not continue from the commit now running.', 'hub');
     if (git(['status', '--porcelain', '--untracked-files=no'])) refuse('this folder has local changes to tracked files.', 'hub');
     // Optional: accept only commits signed by keys listed in deploy-allowed-signers.
     const signers = path.join(stateDirectory, 'deploy-allowed-signers');
     if (fs.existsSync(signers)) {
-      const verified = spawnSync('git', ['-C', codeDirectory, '-c', `gpg.ssh.allowedSignersFile=${signers}`, 'verify-commit', target], {encoding: 'utf8'});
-      if (verified.status !== 0) refuse('it is not signed by an allowed key.');
+      // Only an SSH signature from a listed key counts; no other kind of signature is consulted.
+      const ssh = /^gpgsig -----BEGIN SSH SIGNATURE-----$/m.test(git(['cat-file', 'commit', target]).split('\n\n')[0]);
+      if (!ssh || !gitOk(['-c', 'gpg.format=ssh', '-c', `gpg.ssh.allowedSignersFile=${signers}`, '-c', 'gpg.program=false',
+        '-c', 'gpg.x509.program=false', 'verify-commit', target])) refuse('it is not signed by an allowed key.');
     }
+    const changed = git(['diff', '--name-only', head, target]).split('\n').filter(Boolean);
+    // The hub's private files live in this folder, untracked. A commit must never replace one.
+    const collision = git(['diff', '--name-only', '--diff-filter=A', head, target]).split('\n').filter(Boolean)
+      .find(file => fs.existsSync(path.join(codeDirectory, file)));
+    if (collision) refuse(`it adds ${collision}, which would overwrite a private file in this folder.`);
     // Check the new commit in a scratch copy before this folder changes.
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-deploy-'));
     try {
-      const archive = path.join(scratch, 'source.tar');
-      git(['archive', '--format=tar', '--output', archive, target]);
+      // Write out exactly the files the merge will bring in (an archive could differ from them).
       const tree = path.join(scratch, 'tree');
       fs.mkdirSync(tree);
-      run('tar', ['-xf', archive, '-C', tree]);
-      const changed = git(['diff', '--name-only', head, target]).split('\n').filter(Boolean);
+      const scratchIndex = {env: {...gitEnv, GIT_INDEX_FILE: path.join(scratch, 'index')}};
+      git(['read-tree', target], scratchIndex);
+      git(['checkout-index', '--all', `--prefix=${tree}${path.sep}`], scratchIndex);
       const lockChanged = changed.includes('portal/package-lock.json');
       const npm = path.join(path.dirname(process.execPath), 'npm');
       const install = folder => run(fs.existsSync(npm) ? npm : 'npm', ['ci', '--prefix', path.join(folder, 'portal'), '--ignore-scripts', '--no-audit', '--no-fund'],

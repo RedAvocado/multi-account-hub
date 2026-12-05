@@ -29,7 +29,7 @@ async function until(check, what, timeout = 15000) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-test('a reload replaces the gateway under load without failing a request', {timeout: 60000}, async t => {
+test('a reload replaces the gateway under load without failing a request', {timeout: 120000}, async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-supervisor-'));
   // A stand-in proxy: quick model lists, slow streamed responses, echoing WebSockets.
   const backend = http.createServer((req, res) => {
@@ -158,7 +158,7 @@ test('a reload replaces the gateway under load without failing a request', {time
   assert.deepEqual(failures(), []);
 
   // 4. A worker that dies on its own is replaced, and waiting requests are served.
-  const victim = serving();
+  const victim = await until(serving, 'a serving worker');
   process.kill(victim.worker, 'SIGKILL');
   await until(() => { const value = serving(); return value && value.worker !== victim.worker; }, 'the worker to be replaced');
   await until(async () => await get() === 200, 'service to resume');
@@ -166,8 +166,21 @@ test('a reload replaces the gateway under load without failing a request', {time
   await load;
   assert.ok(results.length > 200, `steady traffic ran (${results.length} requests)`);
 
-  // 5. Stopping the supervisor stops its workers.
-  const last = serving();
+  // 5. Even if the serving worker dies in the middle of a reload that fails,
+  // the supervisor keeps running and brings service back by itself.
+  fs.writeFileSync(hubJson, '{broken');
+  const doomed = (await until(serving, 'a serving worker')).worker;
+  supervisor.kill('SIGHUP');
+  await pause(50);
+  process.kill(doomed, 'SIGKILL');
+  await until(() => status()?.state === 'restarting', 'the supervisor to notice it has no worker');
+  assert.equal(supervisor.exitCode, null, 'the supervisor survived');
+  fs.writeFileSync(hubJson, JSON.stringify({hubUrl: 'https://hub.example.com'}));
+  await until(async () => await get() === 200, 'service to come back unaided', 40000);
+  assert.equal(supervisor.exitCode, null);
+
+  // 6. Stopping the supervisor stops its workers.
+  const last = await until(serving, 'a serving worker');
   supervisor.kill('SIGTERM');
   await new Promise(resolve => supervisor.once('exit', resolve));
   await until(() => !alive(last.worker), 'the worker to stop');
