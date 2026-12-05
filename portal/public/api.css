@@ -1,0 +1,30 @@
+/* API reference page. Builds on portal.css tokens and components. */
+.api-page h1 { margin-top: 8px; }
+.api-back { color: var(--muted); text-decoration: none; font-size: 14px; }
+.api-back:hover { color: var(--text); }
+.api-intro { max-width: 880px; margin: 0 auto 18px; }
+.api-intro p { max-width: 680px; }
+.api-endpoint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.api-method { font: 500 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 5px 8px; border-radius: 6px; background: var(--raised); color: var(--good); letter-spacing: .04em; }
+.api-method.post { color: var(--medium); }
+.api-path { font: 500 15px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+.api-page pre { white-space: pre-wrap; word-break: break-all; }
+.api-copy-row { display: flex; justify-content: flex-end; margin: -4px 0 12px; }
+.api-table { width: 100%; border-collapse: collapse; margin: 6px 0 14px; font-size: 14px; }
+.api-table th, .api-table td { text-align: left; padding: 9px 10px; vertical-align: top; }
+.api-table th { color: var(--faint); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+.api-table tbody tr:nth-child(odd) { background: var(--well); }
+.api-table td:first-child { white-space: nowrap; }
+.api-table td { color: var(--soft); }
+.api-table code { font-size: 13px; }
+.api-accounts { display: grid; gap: 8px; }
+.api-account { background: var(--well); border-radius: 10px; padding: 12px 14px; display: grid; gap: 8px; }
+.api-account-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.api-account-head strong { color: var(--text); }
+.api-account-head span { color: var(--muted); font-size: 13px; }
+.api-account code { font-size: 12px; word-break: break-all; color: var(--soft); }
+.api-account .actions { margin: 0; gap: 8px; }
+.api-paused { color: var(--medium); font-size: 13px; }
+@media (max-width: 640px) {
+  .api-table th:nth-child(3), .api-table td:nth-child(3) { display: none; }
+}

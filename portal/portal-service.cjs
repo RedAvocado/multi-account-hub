@@ -232,6 +232,50 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
       + `${admin}</main><meta name="hub-user" content="${escapeHtml(current.name)}"><meta name="hub-csrf" content="${escapeHtml(current.csrf)}"><script src="/portal.js" defer></script>`);
   }
 
+  function apiPage(current, siteOrigin) {
+    const base = escapeHtml(siteOrigin);
+    const auth = `-H "Authorization: Bearer $(cat ~/.dittodub-provider-hub/device-key)"`;
+    const block = (id, text, label) => `<pre id="${id}" tabindex="0">${text}</pre><div class="api-copy-row"><button type="button" class="secondary small" data-copy="${id}" data-label="${label}">Copy</button></div>`;
+    const usageFields = [
+      ['id', 'Opaque account id. Use it to pause the account.'],
+      ['provider, email, displayName, plan', 'Which account it is.'],
+      ['windows[]', '<code>label</code> (<code>5h</code>, <code>1w</code>, <code>1mo</code> or a model family), <code>remaining</code> percent and <code>resetsAt</code>.'],
+      ['burnRates', 'Quota points used per 10 minutes, hour and day.'],
+      ['bankedResets, resetExpirations[]', 'Codex banked resets and when each expires.'],
+      ['credits', 'Codex credit balance and grants; Claude reports <code>extraUsage</code>.'],
+      ['renewsAt', 'When the subscription renews, if known.'],
+      ['checkedAt, stale', 'When the provider was last read, and whether that reading is old or failed.'],
+      ['pausedUntil', 'Present while the account is paused. Paused accounts keep reporting usage.'],
+    ].map(([name, meaning]) => `<tr><td><code>${name}</code></td><td>${meaning}</td></tr>`).join('');
+    const pauseBodies = [
+      ['{"id": "…", "minutes": 120}', 'Pause for a number of minutes, from 1 up to 30 days (43200).'],
+      ['{"id": "…", "until": "2026-12-24T17:00:00Z"}', 'Pause until a time, at least a minute from now and at most 30 days away.'],
+      ['{"id": "…", "until": null}', 'Resume now.'],
+    ].map(([body, meaning]) => `<tr><td><code>${escapeHtml(body)}</code></td><td>${meaning}</td></tr>`).join('');
+    const errors = [
+      ['400', 'The body is not one of the shapes above.'],
+      ['401', 'The key is missing, revoked or not recognized.'],
+      ['403', 'You may not pause this account (owners pause their own; administrators pause shared ones), or the key is usage-only.'],
+      ['404', 'No account with that id is available to you.'],
+      ['503', 'The hub could not apply the change. Try again.'],
+    ].map(([code, meaning]) => `<tr><td><code>${code}</code></td><td>${meaning}</td></tr>`).join('');
+    return shell('API · Multi-Account Hub', `<header class="topbar">${brand()}<div class="session"><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><a class="api-back" href="/">Back to the hub</a></div></header><main class="api-page">`
+      + `<section class="api-intro"><h1>Hub API</h1><p>Read your accounts' usage and pause them from scripts and agents. Every request uses the hub key of a computer you have set up, and sees only the accounts you can use.</p></section>`
+      + `<section class="card"><h2>Authentication</h2><p class="lead">Send your computer's hub key as a bearer token. Setup saves it at <code>~/.dittodub-provider-hub/device-key</code>. Website sign-in does not work for the API.</p>`
+      + block('api-auth', `export HUB_KEY="$(cat ~/.dittodub-provider-hub/device-key)"\ncurl -s ${base}/v1/usage -H "Authorization: Bearer $HUB_KEY"`, 'Command')
+      + `<p class="note">Base URL: <code>${base}</code>. Revoking a computer revokes its key. Usage-only keys can read usage but cannot pause.</p></section>`
+      + `<section class="card"><div class="api-endpoint"><span class="api-method">GET</span><span class="api-path">/v1/usage</span></div><p class="lead">Every account you may use, with remaining quota, reset times and burn rates.</p>`
+      + block('api-usage', `curl -s ${base}/v1/usage \\\n  ${escapeHtml(auth)}`, 'Command')
+      + `<table class="api-table"><thead><tr><th>Field in accounts[]</th><th>Meaning</th></tr></thead><tbody>${usageFields}</tbody></table></section>`
+      + `<section class="card"><div class="api-endpoint"><span class="api-method post">POST</span><span class="api-path">/v1/accounts/pause</span></div><p class="lead">Pause an account for a set time so the hub stops sending it requests, or resume it early. The same rules as the website apply.</p>`
+      + `<table class="api-table"><thead><tr><th>JSON body</th><th>Effect</th></tr></thead><tbody>${pauseBodies}</tbody></table>`
+      + block('api-pause', `curl -s ${base}/v1/accounts/pause \\\n  ${escapeHtml(auth)} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"id": "ACCOUNT_ID", "minutes": 120}'`, 'Command')
+      + `<p class="note">Response: <code>{"id": "…", "pausedUntil": "2026-12-05T22:00:00.000Z"}</code>, with <code>pausedUntil</code> set to <code>null</code> after a resume.</p>`
+      + `<table class="api-table"><thead><tr><th>Status</th><th>Meaning</th></tr></thead><tbody>${errors}</tbody></table></section>`
+      + `<section class="card"><h2>Your account ids</h2><p class="lead">Use these ids with the pause endpoint.</p><div id="api-accounts" class="api-accounts" aria-live="polite"><p class="muted">Loading your accounts…</p></div><p id="api-status" class="status" role="status"></p></section>`
+      + `</main>`, '<link rel="stylesheet" href="/api.css"><script src="/api.js" defer></script>');
+  }
+
   async function readJson(req) {
     const chunks = []; let size = 0;
     for await (const chunk of req) {
@@ -316,6 +360,15 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
         res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
         res.setHeader('Cache-Control', 'public, max-age=86400');
         return respond(res, 200, fs.readFileSync(path.join(staticDir, url.pathname.slice(1))), 'image/svg+xml');
+      }
+      if (req.method === 'GET' && ['/api.js', '/api.css'].includes(url.pathname) && !url.search) {
+        return respond(res, 200, fs.readFileSync(path.join(staticDir, url.pathname.slice(1))),
+          url.pathname === '/api.js' ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8');
+      }
+      if (req.method === 'GET' && url.pathname === '/api' && !url.search) {
+        const current = session(req);
+        if (!current) return redirect(res, '/');
+        return respond(res, 200, apiPage(current, origin), 'text/html; charset=utf-8');
       }
       if (req.method === 'GET' && url.pathname === '/portal.js' && !url.search) {
         return respond(res, 200, fs.readFileSync(path.join(staticDir, 'portal.js')), 'text/javascript; charset=utf-8');
