@@ -1,0 +1,17 @@
+# Multi-Account Hub: the proxy. Install as a user unit:
+#   ~/.config/systemd/user/hub-proxy.service
+[Unit]
+Description=Multi-Account Hub proxy
+
+[Service]
+ExecStart=%h/.local/share/cliproxy-hub/cliproxyapi-guarded -config %h/.local/share/cliproxy-hub/guarded-config.yaml
+Restart=always
+RestartSec=2
+LimitNOFILE=32768
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

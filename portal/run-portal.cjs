@@ -14,6 +14,7 @@ const {createProviderConnect} = require('./provider-connect-service.cjs');
 const {createDevices} = require('./device-service.cjs');
 const {enqueueDeviceEvent} = require('./monitor-service.cjs');
 const {loadHubConfig} = require('./hub-config.cjs');
+const {installGracefulDrain} = require('../deploy/graceful.cjs');
 
 process.umask(0o077);
 const directory = path.join(process.env.HOME, '.local/share/cliproxy-hub');
@@ -61,6 +62,8 @@ const providerConnect = createProviderConnect({directory,admin});
 const server = createPortal({directory, origin, sites, workspaceDomain: hub.portal.workspaceDomain,
   oauth, admin, usage, activity, providerConnect, devices,
   notifyDevice: event => enqueueDeviceEvent({directory, hubUrl: origin + '/', ...event})});
+// Under the supervisor, a replaced portal finishes its requests before it exits.
+installGracefulDrain(server, {beforeExit: () => providerConnect.close()});
 server.listen(18318, '127.0.0.1');
 // Switch paused accounts back on when their time is up, including any that
 // ended while the portal was stopped.

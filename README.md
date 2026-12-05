@@ -82,6 +82,7 @@ What the hub adds:
 | CLIProxyAPI + key router | Pinned upstream builds with local patches (`upstream/`) so each member can use only the accounts assigned to them. Requests fail closed if routing is unavailable. |
 | `portal/` | Optional website: Google sign-in, setup prompts, connecting accounts, access settings and computers. |
 | `hub-admin.py` | Members, computers and account sharing from the hub's terminal. This is everything a Tailscale-only hub needs. |
+| `deploy/` | Runs the gateway, website and monitor under a small supervisor so new code goes live without dropping requests, and lets a hub follow a Git branch. See [deploy/README.md](deploy/README.md). |
 | `workers/` | Optional keys for headless automation, with an admin API to issue and disable them. Workers are not members. See [workers/README.md](workers/README.md). |
 | `watchdog.py`, `portal/run-monitor.cjs` | Availability checks, account sign-in health and Discord alerts. |
 | `onboarding/`, `scripts/configure-t3-usage.cjs` | Client setup the hub serves with its own address filled in. |
@@ -234,7 +235,8 @@ and you can add the website later.
 
 ## Set up a hub
 
-The hub runs on macOS with LaunchAgents. Keep the Mac plugged in, awake and
+The steps below are for macOS with LaunchAgents; [deploy/README.md](deploy/README.md)
+covers Linux with systemd. Keep the Mac plugged in, awake and
 signed in. You need Node.js 24+, Python 3.9+, Xcode Command Line Tools and Go
 (the build fetches the pinned toolchain).
 
@@ -472,6 +474,9 @@ accounts** (owners). Nobody uses a paused account until the pause ends, when
 the portal switches it back on automatically; **Resume now** ends it early.
 Pauses last up to 30 days and are kept in `account-pauses.json`.
 
+After changing the hub's own code, `node deploy/hub-deploy.cjs reload` puts it
+into service without interrupting requests ([deploy/README.md](deploy/README.md)).
+
 Changes apply to new requests, and requests already streaming may finish. To
 retire an account, set `"disabled": true` in its file in `~/.cli-proxy-api`.
 If a Codex account reports `token_invalidated`, sign it in again.
@@ -568,7 +573,7 @@ the full API, the terminal commands and what is stored.
 Tests use temporary directories and synthetic credentials:
 
 ```bash
-node --test portal/*.test.cjs tests/*.test.cjs workers/*.test.cjs
+node --test portal/*.test.cjs tests/*.test.cjs workers/*.test.cjs deploy/*.test.cjs
 python3 -m unittest discover -s tests -p '*_test.py'
 python3 tests/gateway_integration.py
 python3 tests/router_integration.py   # needs the built proxy and router

@@ -9,7 +9,7 @@ const {ConnectError}=require('./claude-connect-service.cjs');
 function unusedPort() {
   return new Promise((resolve,reject)=>{
     const server=net.createServer();server.on('error',reject);
-    server.listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(error=>error?reject(error):resolve(port));});
+    server.listen({port:0,host:'127.0.0.1',exclusive:true},()=>{const port=server.address().port;server.close(error=>error?reject(error):resolve(port));});
   });
 }
 // Each provider's sign-in shape. Device flows show a code to enter on the

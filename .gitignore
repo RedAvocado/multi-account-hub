@@ -21,6 +21,9 @@
 !/assets/
 !/assets/*.png
 !/assets/*.mp4
+!/deploy/
+!/deploy/*.cjs
+!/deploy/README.md
 !/workers/
 !/workers/*.cjs
 !/workers/README.md
@@ -38,6 +41,8 @@
 !/examples/*.example.yaml
 !/examples/launchd/
 !/examples/launchd/*.plist.example
+!/examples/systemd/
+!/examples/systemd/*.example
 !/upstream/
 !/upstream/sources.json
 !/upstream/patches/

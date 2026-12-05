@@ -83,3 +83,19 @@ test('counting never throws and never grows without bound', t => {
     assert.equal(create().summary(id(9)).week.requests, 0, damaged);
   }
 });
+
+test('two gateways running side by side during a deploy keep each other\'s counts', t => {
+  const {clock, create} = setup(t);
+  const [older, newer] = [create({flushMs: 1000}), create({flushMs: 1000})];
+  for (let round = 0; round < 20; round++) {
+    older.record(id(1), {requestBytes: 1});
+    newer.record(id(1), {requestBytes: 10});
+    newer.record(id(2));
+    clock.at += 400;
+  }
+  older.flush(); newer.flush();
+  clock.at += 2000;
+  for (const view of [older, newer, create()]) {
+    assert.deepEqual([view.summary(id(1)).day.requests, view.summary(id(1)).day.requestBytes, view.summary(id(2)).day.requests], [40, 220, 20]);
+  }
+});

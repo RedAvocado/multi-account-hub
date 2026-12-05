@@ -1,0 +1,26 @@
+# Multi-Account Hub: one supervised service per instance. Install as
+#   ~/.config/systemd/user/hub@.service
+# and enable hub@gateway and hub@monitor (and hub@portal with a website).
+# Replace __NODE__ with the full path of Node.js 24 or newer.
+#
+# "systemctl --user reload hub@gateway" swaps in the code on disk without
+# dropping requests. A restart interrupts them.
+[Unit]
+Description=Multi-Account Hub %i
+After=hub-proxy.service
+
+[Service]
+ExecStart=__NODE__ %h/.local/share/cliproxy-hub/deploy/hub-supervisor.cjs %i
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
+LimitNOFILE=32768
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

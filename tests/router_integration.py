@@ -3,10 +3,12 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +16,8 @@ import urllib.error
 import urllib.request
 
 BASE = Path(__file__).resolve().parent.parent
+# The router plugin is a .dylib on macOS and a .so elsewhere; HUB_TEST_ROUTER names a build to test.
+ROUTER = Path(os.environ.get('HUB_TEST_ROUTER') or BASE / ('key-router-source/out/key-router.' + ('dylib' if sys.platform == 'darwin' else 'so')))
 
 
 def free_port():
@@ -78,7 +82,7 @@ def main():
         root = Path(directory)
         (root / "auth").mkdir()
         (root / "plugins").mkdir()
-        shutil.copy2(BASE / "key-router-source/out/key-router.dylib", root / "plugins/key-router.dylib")
+        shutil.copy2(ROUTER, root / 'plugins' / ROUTER.name)
         config = root / "config.yaml"
         log = (root / "server.log").open("w+")
 

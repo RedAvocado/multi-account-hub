@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +18,8 @@ import urllib.error
 import urllib.request
 
 BASE = Path(__file__).resolve().parent.parent
+# The router plugin is a .dylib on macOS and a .so elsewhere; HUB_TEST_ROUTER names a build to test.
+ROUTER = Path(os.environ.get('HUB_TEST_ROUTER') or BASE / ('key-router-source/out/key-router.' + ('dylib' if sys.platform == 'darwin' else 'so')))
 NODE = shutil.which('node') or 'node'
 MEMBER_KEY = 'synthetic-member-' + 'k' * 30
 MANAGEMENT = 'synthetic-management'
@@ -73,7 +76,7 @@ def main():
         for folder in (hub, home / '.cli-proxy-api', root / 'auth', root / 'plugins'):
             folder.mkdir(parents=True)
         (home / '.cli-proxy-api' / 'management-key').write_text(MANAGEMENT + '\n')
-        shutil.copy2(BASE / 'key-router-source/out/key-router.dylib', root / 'plugins/key-router.dylib')
+        shutil.copy2(ROUTER, root / 'plugins' / ROUTER.name)
         (hub / 'hub.json').write_text(json.dumps({'hubUrl': 'https://hub.example.com'}))
         (hub / 'gateway-users.json').write_text(json.dumps({'users': [
             {'name': 'sam', 'email': 'sam@example.org', 'role': 'admin', 'owner': True, 'enabled': True,

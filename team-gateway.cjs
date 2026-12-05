@@ -20,8 +20,11 @@ const {createClientUsage, usageEndpoint} = require('./portal/client-usage-servic
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 const {createWorkers} = require('./workers/worker-service.cjs');
 const {createWorkerApi} = require('./workers/worker-api.cjs');
+const {installGracefulDrain} = require('./deploy/graceful.cjs');
 
 const directory = process.env.HUB_GATEWAY_DIR || path.join(process.env.HOME, '.local/share/cliproxy-hub');
+// Setup scripts ship with the code, which is not always where the hub keeps its state.
+const codeDirectory = process.env.HUB_CODE_DIR || (process.env.HUB_GATEWAY_DIR ? directory : __dirname);
 const listenPort = Number(process.env.HUB_GATEWAY_PORT || '18317');
 const backendPort = Number(process.env.HUB_BACKEND_PORT || '8317');
 const portalPort = Number(process.env.HUB_PORTAL_PORT || '18318');
@@ -235,7 +238,7 @@ const server = http.createServer((req, res) => {
       const name = req.url === '/setup-codex-hub.sh' ? 'setup-codex-team-hub.sh' :
         req.url === '/setup-google-hub.sh' ? 'setup-google-hub.sh' : 'setup-provider-hub.sh';
       const script = renderClientScript(fs.readFileSync(req.url === '/setup-hub-usage.cjs'
-        ? path.join(directory, 'scripts', 'configure-t3-usage.cjs') : path.join(directory, 'onboarding', name), 'utf8'), hub);
+        ? path.join(codeDirectory, 'scripts', 'configure-t3-usage.cjs') : path.join(codeDirectory, 'onboarding', name), 'utf8'), hub);
       if (script.length > 65536) throw new Error('setup script too large');
       res.writeHead(200, {'Content-Type': 'text/plain; charset=utf-8',
         'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store'});
@@ -324,6 +327,9 @@ server.on('upgrade', (req, client, clientHead) => {
   upstream.end();
 });
 
+// Under the supervisor, a replaced gateway finishes its requests before it exits.
+installGracefulDrain(server, {beforeExit: () => workers.flushUsage()});
+process.on('exit', () => { try { workers.flushUsage(); } catch (_) {} });
 server.headersTimeout = 15000;
 server.requestTimeout = 0; // Long-lived model streams must not be cut off.
 server.listen(listenPort, '127.0.0.1');

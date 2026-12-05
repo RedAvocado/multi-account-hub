@@ -1,0 +1,12 @@
+# Multi-Account Hub: follow the Git branch and deploy new commits without
+# downtime. Install with hub-update.timer in ~/.config/systemd/user/
+# Replace __NODE__ with the full path of Node.js 24 or newer.
+[Unit]
+Description=Multi-Account Hub update
+
+[Service]
+Type=oneshot
+ExecStart=__NODE__ %h/.local/share/cliproxy-hub/deploy/hub-deploy.cjs update
+Nice=10
+UMask=0077
+NoNewPrivileges=yes

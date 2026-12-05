@@ -38,7 +38,9 @@ function emptyWindows() {
 function createActivityUsage({directory, now = Date.now} = {}) {
   if (typeof directory !== 'string' || !directory) throw new Error('Activity history directory is required');
   const file = path.join(directory, 'member-usage.json');
-  let cached = {version: 1, bucketMs: BUCKET, users: {}}, loadedAt = -Infinity;
+  let cached = {version: 1, bucketMs: BUCKET, users: {}}, loadedAt = -Infinity, knownMtime = null;
+  // True when another process has written the file since this one last read or wrote it.
+  const changedElsewhere = () => { try { return fs.statSync(file).mtimeMs !== knownMtime; } catch (_) { return false; } };
 
   function load(force = false) {
     const current = now();
@@ -47,6 +49,7 @@ function createActivityUsage({directory, now = Date.now} = {}) {
     try {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || (stat.mode & 0o077) || stat.size > MAX_BYTES) return cached;
+      knownMtime = stat.mtimeMs;
       const value = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (value?.version !== 1 || value.bucketMs !== BUCKET || !value.users ||
           typeof value.users !== 'object' || Array.isArray(value.users) || Object.keys(value.users).length > MAX_USERS) return cached;
@@ -79,6 +82,7 @@ function createActivityUsage({directory, now = Date.now} = {}) {
       fs.writeFileSync(temporary, raw, {mode: 0o600, flag: 'wx'});
       fs.renameSync(temporary, file);
       cached = value; loadedAt = current;
+      try { knownMtime = fs.statSync(file).mtimeMs; } catch (_) { knownMtime = null; }
     } finally {
       try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
@@ -88,9 +92,9 @@ function createActivityUsage({directory, now = Date.now} = {}) {
     if (!identity?.name || !identity?.email) return;
     const current = now();
     const stamp = Math.floor(current / BUCKET) * BUCKET;
-    // The gateway is the sole writer. Reuse the in-process snapshot so each
-    // model request does not reread the full history before updating it.
-    const previous = load();
+    // Reuse the in-process snapshot so each model request does not reread the
+    // full history, unless another gateway (during a deploy) has written since.
+    const previous = load(changedElsewhere());
     const users = {};
     for (const [key, user] of Object.entries(previous.users)) {
       const buckets = Object.fromEntries(Object.entries(user.buckets)

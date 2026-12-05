@@ -42,3 +42,23 @@ test('activity keeps historical buckets while pruning records outside the retent
   const value = JSON.parse(fs.readFileSync(path.join(directory, 'member-usage.json'), 'utf8'));
   assert.equal(Object.keys(value.users).length, 1);
 });
+
+test('two gateways running side by side during a deploy keep each other\'s counts', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-activity-overlap-'));
+  try {
+    let current = Date.parse('2026-12-01T12:00:00.000Z');
+    const [older, newer] = [createActivityUsage({directory, now: () => current}), createActivityUsage({directory, now: () => current})];
+    const jordan = {name: 'jordan', email: 'jordan@example.org'}, riley = {name: 'riley', email: 'riley@example.org'};
+    // Interleaved well inside the two-second window each process caches the file for.
+    for (let round = 0; round < 25; round++) {
+      older.record(jordan, {requestBytes: 1});
+      newer.record(jordan, {requestBytes: 10});
+      newer.record(riley, {});
+      current += 50;
+    }
+    current += 5000;
+    const reader = createActivityUsage({directory, now: () => current});
+    assert.deepEqual([reader.getForUser(jordan).windows.day.requests, reader.getForUser(jordan).windows.day.requestBytes], [50, 275]);
+    assert.equal(reader.getForUser(riley).windows.day.requests, 25);
+  } finally { fs.rmSync(directory, {recursive: true, force: true}); }
+});

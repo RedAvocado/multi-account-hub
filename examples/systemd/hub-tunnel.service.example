@@ -1,0 +1,15 @@
+# Multi-Account Hub: Cloudflare Tunnel with post-quantum key agreement.
+# Install as ~/.config/systemd/user/hub-tunnel.service
+# Replace __CLOUDFLARED__ with the full path of cloudflared.
+[Unit]
+Description=Multi-Account Hub tunnel
+
+[Service]
+ExecStart=__CLOUDFLARED__ tunnel --no-autoupdate --config %h/.local/share/cliproxy-hub/tunnel.yaml --post-quantum run
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

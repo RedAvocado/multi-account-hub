@@ -200,6 +200,7 @@ function createWorkers({directory, now = Date.now, randomBytes = crypto.randomBy
     },
     note,
     beginActivity: id => usage.begin(id),
+    flushUsage: () => usage.flush(),
     createWorker(input) {
       const {key, entry} = create('worker', input);
       return {key, worker: workerView(entry)};

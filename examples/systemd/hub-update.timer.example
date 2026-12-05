@@ -1,0 +1,11 @@
+# Multi-Account Hub: check for new commits every minute.
+[Unit]
+Description=Multi-Account Hub update check
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
