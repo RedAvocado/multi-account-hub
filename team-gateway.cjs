@@ -16,6 +16,8 @@ const {createAdministration} = require('./portal/admin-service.cjs');
 const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
 const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
+const {createMetrics} = require('./portal/metrics-service.cjs');
+const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta} = require('./portal/stream-inspector.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 const {createWorkers} = require('./workers/worker-service.cjs');
@@ -46,7 +48,35 @@ const workerRecheckMs = Math.max(100, Number(process.env.HUB_WORKER_RECHECK_MS |
 const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const activity = createActivityUsage({directory});
+const metrics = createMetrics({directory});
 const workers = createWorkers({directory});
+const activeInferenceActors = new Map();
+let activeInferenceTotal = 0;
+
+function actorIdForKey(key) {
+  if (key.kind === 'worker') return `w:${key.worker.id}`;
+  return `m:${key.identity?.name || ''}:${String(key.identity?.email || '').toLowerCase()}`;
+}
+
+function beginInference(actorKey) {
+  activeInferenceTotal++;
+  activeInferenceActors.set(actorKey, (activeInferenceActors.get(actorKey) || 0) + 1);
+  const concurrency = activeInferenceTotal;
+  const activeUsers = activeInferenceActors.size;
+  let released = false;
+  return {
+    concurrency,
+    activeUsers,
+    release() {
+      if (released) return;
+      released = true;
+      activeInferenceTotal = Math.max(0, activeInferenceTotal - 1);
+      const next = (activeInferenceActors.get(actorKey) || 1) - 1;
+      if (next > 0) activeInferenceActors.set(actorKey, next);
+      else activeInferenceActors.delete(actorKey);
+    },
+  };
+}
 const workerApi = createWorkerApi({workers});
 // Burn rates come from the monitor's private usage history (read-only here).
 const administration = createAdministration({directory, authDir});
@@ -58,7 +88,7 @@ function portalEndpoint(req) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (_) { return false; }
   if (url.origin !== 'http://localhost') return false;
-  const reads = new Set(['/', '/dittodub-white.svg', '/favicon.svg', '/sign-in', '/oauth/callback', '/oauth/complete', '/portal.css', '/portal.js', '/login-link', '/login-link.js', '/portal/admin', '/portal/usage', '/portal/accounts/mine', '/portal/admin/devices', '/api', '/api.js', '/api.css']);
+  const reads = new Set(['/', '/dittodub-white.svg', '/favicon.svg', '/sign-in', '/oauth/callback', '/oauth/complete', '/portal.css', '/portal.js', '/login-link', '/login-link.js', '/portal/admin', '/portal/usage', '/portal/analytics', '/portal/accounts/mine', '/portal/admin/devices', '/api', '/api.js', '/api.css', '/analytics', '/analytics.js', '/analytics.css']);
   const writes = new Set(['/portal/login-link', '/portal/setup-code', '/portal/logout', '/portal/redeem', '/portal/admin', '/portal/admin/access', '/portal/admin/sync', '/portal/claude/start', '/portal/claude/complete', '/portal/claude/cancel', '/portal/claude/status', '/portal/providers/start', '/portal/providers/complete', '/portal/providers/cancel', '/portal/providers/status', '/portal/accounts/sharing', '/portal/accounts/pause', '/portal/admin/devices/revoke']);
   return (req.method === 'GET' && reads.has(url.pathname)) || (req.method === 'POST' && writes.has(url.pathname));
 }
@@ -75,22 +105,34 @@ function forwardPortal(req, res) {
     503, 'Sign-in temporarily unavailable');
 }
 
-function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone) {
+function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone, onReqChunk) {
   const started = Date.now();
-  let requestBytes = 0, responseBytes = 0, statusCode = null, finished = false;
+  let requestBytes = 0, responseBytes = 0, statusCode = null, headersAt = null, firstByteAt = null, finished = false;
   const finish = () => {
     if (finished) return;
     finished = true;
-    try { onDone?.({statusCode, requestBytes, responseBytes, durationMs: Math.max(0, Date.now() - started)}); } catch (_) {}
+    const ended = Date.now();
+    const ttftAnchor = firstByteAt ?? headersAt;
+    const ttftMs = ttftAnchor !== null ? Math.max(0, ttftAnchor - started) : null;
+    try { onDone?.({statusCode, requestBytes, responseBytes, ttftMs, durationMs: Math.max(0, ended - started)}); } catch (_) {}
   };
-  if (onDone) req.on('data', chunk => { requestBytes += chunk.length; });
+  if (onDone || onReqChunk) {
+    req.on('data', chunk => {
+      requestBytes += chunk.length;
+      if (onReqChunk) { try { onReqChunk(chunk); } catch (_) {} }
+    });
+  }
   const upstream = http.request(options, reply => {
     if (res.destroyed) { reply.destroy(); return; }
+    headersAt = Date.now();
     statusCode = reply.statusCode || 502;
     // pipe() does not propagate a truncated source response. Close the caller
     // as incomplete so it can recover, rather than hanging or accepting a
     // partial model response as a successful completion.
-    reply.on('data', chunk => { responseBytes += chunk.length; });
+    reply.on('data', chunk => {
+      if (firstByteAt === null && chunk.length > 0) firstByteAt = Date.now();
+      responseBytes += chunk.length;
+    });
     reply.on('error', () => { finish(); res.destroy(); });
     reply.on('aborted', () => { finish(); res.destroy(); });
     reply.on('end', finish);
@@ -274,9 +316,40 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  let onDone, onReqChunk;
+  if (tracksActivity(req)) {
+    const finishActivity = beginActivity(key);
+    const actorKey = actorIdForKey(key);
+    const urlMeta = inferRequestMeta(req.url);
+    const slot = urlMeta.operation === 'count_tokens' ? null : beginInference(actorKey);
+    const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model', 'stream']);
+    onReqChunk = inspector ? chunk => inspector.feed(chunk) : undefined;
+    onDone = stats => {
+      try { finishActivity(stats); } catch (_) {}
+      try {
+        if (!slot) return;
+        slot.release();
+        const body = inspector ? inspector.result() : {};
+        const meta = inferRequestMeta(req.url, body.model, body.stream);
+        metrics.record({
+          provider: meta.provider,
+          model: meta.model,
+          operation: meta.operation,
+          statusCode: stats.statusCode || 0,
+          ttftMs: stats.ttftMs,
+          durationMs: stats.durationMs,
+          requestBytes: stats.requestBytes,
+          responseBytes: stats.responseBytes,
+          concurrency: slot.concurrency,
+          activeUsers: slot.activeUsers,
+          actorKey,
+          source: key.kind === 'worker' ? 'worker' : 'member',
+        });
+      } catch (_) {}
+    };
+  }
   forwardHttp(req, res, {host: '127.0.0.1', port: backendPort, path: req.url,
-    method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '',
-    tracksActivity(req) ? beginActivity(key) : undefined);
+    method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '', onDone, onReqChunk);
 });
 
 server.on('upgrade', (req, client, clientHead) => {
@@ -306,9 +379,45 @@ server.on('upgrade', (req, client, clientHead) => {
   const pendingClient = new PassThrough();
   pendingClient.on('error', () => client.destroy());
   client.pipe(pendingClient);
+  const actorKey = actorIdForKey(key);
+  let wsTurn = null;
+  const wsInspector = createWsResponsesInspector({
+    onTurnStart(turn) {
+      const slot = beginInference(actorKey);
+      wsTurn = {started: Date.now(), firstTokenAt: null, slot, provider: turn.provider, model: turn.model};
+    },
+    onTurnFirstToken() {
+      if (wsTurn && wsTurn.firstTokenAt === null) wsTurn.firstTokenAt = Date.now();
+    },
+    onTurnEnd(turn) {
+      if (!wsTurn) return;
+      const currentTurn = wsTurn;
+      wsTurn = null;
+      currentTurn.slot.release();
+      const ended = Date.now();
+      metrics.record({
+        provider: turn.provider || currentTurn.provider,
+        model: turn.model || currentTurn.model,
+        operation: 'inference',
+        statusCode: turn.statusCode,
+        rateLimited: turn.rateLimited === true,
+        ttftMs: currentTurn.firstTokenAt !== null ? Math.max(0, currentTurn.firstTokenAt - currentTurn.started) : null,
+        durationMs: Math.max(0, ended - currentTurn.started),
+        requestBytes: turn.requestBytes,
+        responseBytes: turn.responseBytes,
+        concurrency: currentTurn.slot.concurrency,
+        activeUsers: currentTurn.slot.activeUsers,
+        actorKey,
+        source: key.kind === 'worker' ? 'worker' : 'member',
+      });
+    },
+  });
   let backendSocket;
   client.on('end', () => client.destroy());
-  client.on('close', () => { upstream.destroy(); pendingClient.destroy(); backendSocket?.destroy(); });
+  client.on('close', () => {
+    try { wsInspector.close(); } catch (_) {}
+    upstream.destroy(); pendingClient.destroy(); backendSocket?.destroy();
+  });
   upstream.on('upgrade', (reply, backend, backendHead) => {
     if (client.destroyed) { backend.destroy(); return; }
     backendSocket = backend;
@@ -317,9 +426,17 @@ server.on('upgrade', (req, client, clientHead) => {
     client.write(`HTTP/1.1 ${reply.statusCode} ${reply.statusMessage}\r\n`);
     for (let i = 0; i < reply.rawHeaders.length; i += 2) client.write(`${reply.rawHeaders[i]}: ${reply.rawHeaders[i + 1]}\r\n`);
     client.write('\r\n');
-    if (backendHead.length) client.write(backendHead);
-    if (clientHead.length) backend.write(clientHead);
+    if (backendHead.length) {
+      try { wsInspector.feedServer(backendHead); } catch (_) {}
+      client.write(backendHead);
+    }
+    if (clientHead.length) {
+      try { wsInspector.feedClient(clientHead); } catch (_) {}
+      backend.write(clientHead);
+    }
     pendingClient.pipe(backend).pipe(client);
+    pendingClient.on('data', chunk => { try { wsInspector.feedClient(chunk); } catch (_) {} });
+    backend.on('data', chunk => { try { wsInspector.feedServer(chunk); } catch (_) {} });
   });
   upstream.on('response', (reply) => { client.end(`HTTP/1.1 ${reply.statusCode} Upstream Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); reply.resume(); });
   upstream.on('error', () => { if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); });
@@ -328,8 +445,10 @@ server.on('upgrade', (req, client, clientHead) => {
 });
 
 // Under the supervisor, a replaced gateway finishes its requests before it exits.
-installGracefulDrain(server, {beforeExit: () => workers.flushUsage()});
-process.on('exit', () => { try { workers.flushUsage(); } catch (_) {} });
+const flushAll = () => { try { workers.flushUsage(); } catch (_) {} try { metrics.flush(); } catch (_) {} };
+installGracefulDrain(server, {beforeExit: flushAll});
+process.on('exit', flushAll);
+process.once('SIGTERM', () => { flushAll(); process.exit(0); });
 server.headersTimeout = 15000;
 server.requestTimeout = 0; // Long-lived model streams must not be cut off.
 server.listen(listenPort, '127.0.0.1');

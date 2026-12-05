@@ -36,7 +36,7 @@ function browserCookie(name, value, seconds) {
   return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${seconds}`;
 }
 
-function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, claudeConnect, providerConnect, devices, notifyDevice, now = Date.now}) {
+function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, metrics, claudeConnect, providerConnect, devices, notifyDevice, now = Date.now}) {
   // Each site is a public address for this same website. Sign-in, CSRF and
   // redirects stay on the address the browser used.
   const sites = (siteList || [{origin, callbackOrigin, callbackPath}]).map(site => {
@@ -225,7 +225,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
       return shell('Multi-Account Hub', `<main class="welcome"><section class="card hero">${brand()}<h1>Every Claude and Codex account, one hub.</h1><p>Sign in with your ${escapeHtml(workspaceDomain)} Google account to see usage, connect a computer, or add an account.</p><a class="button" href="/sign-in">Sign in with Google</a>${message ? `<p class="error">${escapeHtml(message)}</p>` : ''}</section></main>`);
     }
     const admin = current.isAdmin ? `<section class="card" id="admin"><h2>Team access</h2><p class="lead">Choose which shared accounts each person can use. Personal accounts stay with their owners.</p><div id="admin-list"><p class="muted">Loading access settings…</p></div><p id="admin-status" class="status" role="status"></p></section><section class="card" id="admin-devices"><div class="card-heading"><div><h2>Computers</h2><p class="lead">Registered computers and the address each was last seen from.</p></div><button id="devices-refresh" type="button" class="secondary small">Refresh</button></div><div id="devices-list"><p class="muted">Loading computers…</p></div><p class="note">The hub computer may also use a direct local connection, which is not listed. Addresses can change and are never used as an access rule.</p><p id="devices-status" class="status" role="status"></p></section>` : '';
-    return shell('Multi-Account Hub', `<header class="topbar">${brand()}<div class="session"><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><button id="logout" type="button" class="secondary small">Sign out</button></div></header><main>`
+    return shell('Multi-Account Hub', `<header class="topbar">${brand()}<div class="session"><a class="button secondary small" href="/analytics">Analytics</a><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><button id="logout" type="button" class="secondary small">Sign out</button></div></header><main>`
       + `<section class="card" id="usage"><div class="card-heading"><div><h2>Usage</h2><p class="lead">Account limits, plan renewals, and member activity refresh every 30 seconds.</p></div><button id="usage-refresh" type="button" class="secondary small">Refresh</button></div><div id="people-usage" aria-live="polite"></div><div id="usage-list" aria-live="polite"><p class="muted">Loading usage…</p></div></section>`
       + `<section class="card setup-section"><h2>Connect a computer</h2><p class="lead">Create a setup prompt, then paste it into the coding assistant on the computer where you use T3 Code. If T3 Code is not installed yet, copy it with installation instructions and the assistant will install and verify everything.</p><button id="setup" type="button">Create setup prompt</button><div id="result" hidden><p class="note">This prompt contains a private one-time code. It expires in two hours.</p><pre id="setup-prompt" tabindex="0"></pre><div class="actions"><button id="copy-prompt" type="button">Copy prompt</button><button id="copy-install-prompt" type="button" class="secondary">Copy with instructions to install T3 Code</button><p id="copy-status" class="status" role="status"></p></div><details><summary>Set up in Terminal instead</summary><p>Your one-time setup code:</p><code id="code"></code><p>Run this, then paste the code when asked:</p><pre>setup_dir="$(mktemp -d)" &amp;&amp; curl -fsS ${escapeHtml(siteOrigin)}/setup-provider-hub.sh -o "$setup_dir/setup.sh" &amp;&amp; bash "$setup_dir/setup.sh"</pre><p class="note">The script saves a private connection on this computer and explains how to add HUB Codex and HUB Claude to T3 Code.</p></details></div><p id="error" role="alert"></p></section>`
       + `<section class="card" id="provider-connect"><h2>Connect an account</h2><p class="lead">Add or reconnect a Claude, Codex, Gemini or Grok account and choose who can use it.</p><form id="provider-start-form"><div class="fields"><div><label for="provider-type">Provider</label><select id="provider-type"><option value="codex">Codex</option><option value="claude">Claude</option><option value="antigravity">Gemini (Google account)</option><option value="xai">Grok (xAI account)</option></select></div><div><label for="provider-visibility">Sharing</label><select id="provider-visibility"><option value="personal">Personal: only me</option><option value="team">Shared with the team</option></select></div></div><p class="note">Personal accounts are only ever used for you, even by administrators. You can change this later.</p><button type="submit">Connect account</button></form><div id="provider-flow" hidden><p id="provider-instructions"></p><a id="provider-link" class="button" href="#" target="_blank" rel="noopener noreferrer">Open provider sign-in</a><div id="provider-device" hidden><p>Enter this code on the provider sign-in page:</p><code id="provider-code"></code><p class="note">Come back here after you approve it.</p></div><div id="provider-callback-wrap" hidden><p>After approving, your browser may say it cannot connect to localhost. Copy the whole address from the address bar and paste it here.</p><form id="provider-callback-form" autocomplete="off"><label for="provider-callback">Callback address</label><input id="provider-callback" type="text" spellcheck="false" autocomplete="off" placeholder="http://localhost:…" required><div class="actions"><button type="submit">Complete sign-in</button></div></form><p class="note">Paste it only here. It contains a short-lived sign-in code.</p></div><button id="provider-cancel" type="button" class="secondary">Cancel</button></div><p id="provider-status" class="status" role="status"></p><h3 class="subheading">Your accounts</h3><div id="owned-accounts"><p class="muted">Loading your accounts…</p></div><p id="owned-status" class="status" role="status"></p></section>`
@@ -275,6 +275,30 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
       + `<section class="card"><h2>Your account ids</h2><p class="lead">Use these ids with the pause endpoint.</p><div id="api-accounts" class="api-accounts" aria-live="polite"><p class="muted">Loading your accounts…</p></div><p id="api-status" class="status" role="status"></p></section>`
       + `</main>`, '<link rel="stylesheet" href="/api.css"><script src="/api.js" defer></script>');
   }
+
+
+  function analyticsPage(current) {
+    const nav = `<nav class="hub-nav" aria-label="Primary"><a href="/#usage">Usage</a><a href="/analytics" aria-current="page">Analytics</a><a href="/#setup">Recommended setup</a><a href="/#accounts">Accounts</a><a href="/api">API</a>${current.isAdmin ? '<a href="/#admin">Admin</a>' : ''}</nav>`;
+    return shell('Analytics · Multi-Account Hub', `<header class="topbar">${brand()}${nav}<div class="session"><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><a class="analytics-back" href="/">Hub</a></div></header><main class="analytics-page">`
+      + `<section class="card analytics-header-card"><div class="card-heading"><div><h1>Analytics</h1><p class="lead">Model latency, team traffic, and concurrency impact. Refreshes every 30 seconds.</p></div><div class="analytics-top-actions"><span id="analytics-updated" class="analytics-updated"></span><button id="analytics-refresh" type="button" class="secondary small">Refresh</button></div></div>`
+      + `<div class="analytics-controls"><div class="board-periods" id="analytics-ranges" role="group" aria-label="Time range"><button type="button" data-range="1h" aria-pressed="false">1h</button><button type="button" data-range="6h" aria-pressed="false">6h</button><button type="button" data-range="24h" aria-pressed="true">24h</button><button type="button" data-range="7d" aria-pressed="false">7d</button><button type="button" data-range="30d" aria-pressed="false">30d</button></div>`
+      + `<div class="analytics-filters"><div class="provider-pills" id="analytics-providers" role="group" aria-label="Provider filter"></div><label class="sr-only" for="analytics-model">Model filter</label><select id="analytics-model" class="model-select" aria-label="Filter by model"><option value="all">All models</option></select></div></div>`
+      + `<p id="analytics-banner" class="analytics-banner" hidden></p>`
+      + `<div id="analytics-kpis" class="kpi-grid" aria-live="polite"><p class="muted">Loading analytics…</p></div>`
+      + `<div id="analytics-insights" class="insights-grid"></div>`
+      + `</section>`
+      + `<section class="card chart-card" aria-labelledby="latency-chart-title"><div class="chart-head"><div><h2 id="latency-chart-title">Model latency over time</h2><p class="chart-sub" id="latency-chart-sub">Median (p50) and tail (p95) response latency alongside request volume.</p></div><div class="chart-toggles"><div class="board-periods" id="latency-metric-toggle" role="group" aria-label="Latency metric"><button type="button" data-metric="ttft" aria-pressed="true">First response</button><button type="button" data-metric="duration" aria-pressed="false">Total duration</button></div><label class="toggle-chip"><input type="checkbox" id="toggle-traffic-overlay" checked><span>Traffic overlay</span></label></div></div><div id="latency-readout" class="chart-readout"></div><div id="latency-chart" class="chart-frame"></div><div id="latency-legend" class="chart-legend"></div></section>`
+      + `<section class="card chart-card" aria-labelledby="traffic-chart-title"><div class="chart-head"><div><h2 id="traffic-chart-title">Team traffic &amp; concurrent load</h2><p class="chart-sub">Requests by provider or source, with peak simultaneous load overlaid.</p></div><div class="chart-toggles"><div class="board-periods" id="traffic-split-toggle" role="group" aria-label="Traffic breakdown"><button type="button" data-split="provider" aria-pressed="true">By provider</button><button type="button" data-split="source" aria-pressed="false">Members vs workers</button></div></div></div><div id="traffic-readout" class="chart-readout"></div><div id="traffic-chart" class="chart-frame"></div><div id="traffic-legend" class="chart-legend"></div></section>`
+      + `<div class="analytics-two-col">`
+      + `<section class="card chart-card" aria-labelledby="concurrency-chart-title"><div class="chart-head"><div><h2 id="concurrency-chart-title">Concurrency vs. latency</h2><p class="chart-sub" id="concurrency-chart-sub">Does overlapping team usage slow providers down?</p></div><div class="board-periods" id="concurrency-mode-toggle" role="group" aria-label="Concurrency grouping"><button type="button" data-mode="requests" aria-pressed="true">Active requests</button><button type="button" data-mode="users" aria-pressed="false">Active members</button></div></div><div id="concurrency-chart" class="chart-frame"></div></section>`
+      + `<section class="card chart-card" aria-labelledby="hourly-chart-title"><div class="chart-head"><div><h2 id="hourly-chart-title">Time-of-day pattern</h2><p class="chart-sub">Traffic volume and response speed by local hour (spot provider peak hours).</p></div></div><div id="hourly-readout" class="chart-readout"></div><div id="hourly-chart" class="chart-frame"></div><div id="hourly-legend" class="chart-legend"></div></section>`
+      + `</div>`
+      + `<section class="card" aria-labelledby="breakdown-title"><div class="card-heading"><div><h2 id="breakdown-title">Provider &amp; model breakdown</h2><p class="lead">Click a provider or model to focus all charts above. Shifts compare against the prior period of equal length.</p></div><button id="analytics-clear-filter" type="button" class="secondary small" hidden>Show all</button></div><div id="provider-cards" class="provider-strip"></div><div id="model-table-wrap" class="table-wrap"><p class="muted">Loading models…</p></div>`
+      + `<details class="usage-guide"><summary>Reading these metrics</summary><p><strong>First response (TTFT)</strong> measures time from request start to the first streamed response chunk (HTTP) or first output event after <code>response.create</code> (Codex WebSockets). It is the clearest signal of provider queueing or throttling.</p><p><strong>Total duration</strong> covers the entire generation until completion, which also grows with longer answers. <strong>p50</strong> is the median request; <strong>p95</strong> captures the slowest 5%.</p><p><strong>Concurrency</strong> records how many model requests (and distinct members/workers) were in flight across the hub when each request started. Token-counting calls are excluded from inference latency. Historical periods prior to detailed telemetry use the 10-minute member ledger (traffic, active members, and average duration). No prompt or response content is ever stored.</p></details></section>`
+      + `<p id="analytics-error" class="error" role="alert"></p>`
+      + `</main>`, '<link rel="stylesheet" href="/analytics.css"><script src="/analytics.js" defer></script>');
+  }
+
 
   async function readJson(req) {
     const chunks = []; let size = 0;
@@ -361,14 +385,19 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
         res.setHeader('Cache-Control', 'public, max-age=86400');
         return respond(res, 200, fs.readFileSync(path.join(staticDir, url.pathname.slice(1))), 'image/svg+xml');
       }
-      if (req.method === 'GET' && ['/api.js', '/api.css'].includes(url.pathname) && !url.search) {
+      if (req.method === 'GET' && ['/api.js', '/api.css', '/analytics.js', '/analytics.css'].includes(url.pathname) && !url.search) {
         return respond(res, 200, fs.readFileSync(path.join(staticDir, url.pathname.slice(1))),
-          url.pathname === '/api.js' ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8');
+          url.pathname.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8');
       }
       if (req.method === 'GET' && url.pathname === '/api' && !url.search) {
         const current = session(req);
         if (!current) return redirect(res, '/');
         return respond(res, 200, apiPage(current, origin), 'text/html; charset=utf-8');
+      }
+      if (req.method === 'GET' && url.pathname === '/analytics' && !url.search) {
+        const current = session(req);
+        if (!current) return redirect(res, '/');
+        return respond(res, 200, analyticsPage(current), 'text/html; charset=utf-8');
       }
       if (req.method === 'GET' && url.pathname === '/portal.js' && !url.search) {
         return respond(res, 200, fs.readFileSync(path.join(staticDir, 'portal.js')), 'text/javascript; charset=utf-8');
@@ -406,6 +435,26 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
         if (pending) relays.delete(id);
         if (!pending || pending.site !== siteIndex || url.searchParams.getAll('relay').length !== 1) return respond(res, 401, page(null, 'Sign-in expired. Please try again.'), 'text/html; charset=utf-8');
         return await finishLogin(req, res, pending.state, pending.code, siteIndex);
+      }
+      if (req.method === 'GET' && url.pathname === '/portal/analytics') {
+        const current = session(req);
+        if (!current) return json(res, 403, {error: 'Sign in again to see analytics.'});
+        if (!metrics) return json(res, 503, {error: 'Analytics are temporarily unavailable.'});
+        const allowedKeys = new Set(['range', 'provider', 'model']);
+        for (const key of url.searchParams.keys()) {
+          if (!allowedKeys.has(key)) return json(res, 400, {error: 'Invalid analytics query.'});
+        }
+        const range = url.searchParams.get('range') || '24h';
+        const provider = url.searchParams.get('provider') || 'all';
+        const model = url.searchParams.get('model') || 'all';
+        if (!['1h', '6h', '24h', '7d', '30d'].includes(range)) return json(res, 400, {error: 'Invalid time range.'});
+        if (provider !== 'all' && !['codex', 'claude', 'antigravity', 'xai', 'other'].includes(provider)) {
+          return json(res, 400, {error: 'Invalid provider.'});
+        }
+        if (model !== 'all' && !/^[A-Za-z0-9._:/-]{1,120}$/.test(model)) return json(res, 400, {error: 'Invalid model.'});
+        try {
+          return json(res, 200, metrics.query({range, provider, model}));
+        } catch (_) { return json(res, 503, {error: 'Analytics are temporarily unavailable.'}); }
       }
       if (req.method === 'GET' && url.pathname === '/portal/usage' && (!url.search || url.search === '?refresh=1')) {
         const current = session(req);
