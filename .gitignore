@@ -21,6 +21,9 @@
 !/assets/
 !/assets/*.png
 !/assets/*.mp4
+!/workers/
+!/workers/*.cjs
+!/workers/README.md
 !/onboarding/
 !/onboarding/*.sh
 !/tests/

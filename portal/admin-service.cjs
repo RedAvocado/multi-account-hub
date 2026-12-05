@@ -96,6 +96,10 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
 }
 
 const MAX_PAUSE_MS = 30 * 24 * 60 * 60 * 1000;
+// Routing identities that are not members (the worker pool, see workers/).
+// They follow the team's shared accounts and can never own or hold a personal
+// account, so they are left out wherever the router is compared with members.
+const SERVICE_USERS = new Set(['workers']);
 
 function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir),
   setAuthDisabled = authStatusClient(authDir), now = Date.now}) {
@@ -234,6 +238,13 @@ function createAdministration({directory, authDir, management = managementClient
   // Shared (non-personal) accounts a member holds. Personal accounts never
   // take part in sync: they stay with their owner only.
   const sharedIds = (ids, accounts) => ids.filter(id => !accounts.find(account => account.id === id)?.personal);
+  // A routing identity is a service only while no member has its name, so a
+  // hub with a member called "workers" behaves exactly as it always has.
+  const isService = (name, gateway) => SERVICE_USERS.has(name) && !gateway.some(user => user.name === name);
+  // Everyone the router should know: each member, plus any service identity it already holds.
+  function routedNames(config, gateway) {
+    return new Set([...gateway.map(user => user.name), ...config.users.map(user => user.name).filter(name => isService(name, gateway))]);
+  }
 
   async function snapshot() {
     const [config, accounts, gateway] = await Promise.all([management('GET'), Promise.resolve().then(readAccounts), Promise.resolve().then(gatewayUsers)]);
@@ -307,27 +318,37 @@ function createAdministration({directory, authDir, management = managementClient
       validateConfig(config);
       if (version(config, gateway) !== input.version) throw new AdminError(409, 'Access changed elsewhere. Refresh and try again.');
       if (!input.enabled) { writeSync(false); return {ok: true}; }
-      const names = new Set(gateway.map(user => user.name));
+      const names = routedNames(config, gateway);
       if (config.users.length !== names.size || [...names].some(name => config.users.filter(user => user.name === name).length !== 1)) {
         throw new AdminError(409, 'Account routing needs administrator review.');
       }
       const previous = new Map();
       for (const user of config.users) {
         const ids = selectedIds(user);
-        if (ids === null || ids.some(id => !accounts.some(account => account.id === id))) {
+        // A service identity's list is replaced below, so a stale entry in it is harmless.
+        if (ids === null || (!isService(user.name, gateway) && ids.some(id => !accounts.some(account => account.id === id)))) {
           throw new AdminError(409, `${user.name} has an unrecognized account rule; use the administrator tool to review it.`);
         }
         previous.set(user.name, ids);
       }
+      const memberLists = [...previous].filter(([name]) => !isService(name, gateway)).map(([, ids]) => ids);
       for (const id of input.accounts) {
         const account = accounts.find(candidate => candidate.id === id);
         if (!account) throw new AdminError(400, 'An account is no longer available.');
         if (account.personal) throw new AdminError(403, 'A personal account stays with its owner and cannot be shared with everyone.');
-        const newlyAssigned = [...previous.values()].some(ids => !ids.includes(id));
+        const newlyAssigned = memberLists.some(ids => !ids.includes(id));
         if (newlyAssigned && account.disabled) throw new AdminError(400, 'A disabled account cannot be newly assigned.');
         if (newlyAssigned && account.visibility === 'unmanaged') throw new AdminError(403, 'Account ownership must be established before granting access.');
       }
       for (const user of config.users) {
+        if (isService(user.name, gateway)) {
+          // A service identity follows the shared list, but only gains accounts with a recorded owner.
+          const held = previous.get(user.name);
+          user.primary = input.accounts.filter(id => held.includes(id) ||
+            accounts.find(account => account.id === id).visibility !== 'unmanaged').map(id => 'id=' + id);
+          user.access = [];
+          continue;
+        }
         const personal = previous.get(user.name).filter(id => {
           const account = accounts.find(candidate => candidate.id === id);
           return account.personal && account.owner === user.name;
@@ -396,7 +417,7 @@ function createAdministration({directory, authDir, management = managementClient
     const policies = readPolicies();
     if (!policies || !policies.accounts[id] || policies.accounts[id].owner !== identity.name) throw new AdminError(503, 'Account ownership is unavailable.');
     const previous = structuredClone(policies);
-    const knownUsers = new Set(gateway.map(user => user.name));
+    const knownUsers = routedNames(config, gateway);
     if (config.users.length !== knownUsers.size || config.users.some(user => !knownUsers.has(user.name) || selectedIds(user) === null) ||
         [...knownUsers].some(name => config.users.filter(user => user.name === name).length !== 1)) {
       throw new AdminError(409, 'Account routing needs administrator review.');
@@ -557,4 +578,4 @@ function createAdministration({directory, authDir, management = managementClient
   return {snapshot, setPermissions, setSync, setEnabled, mine, setVisibility, claimAccount, setPause, resumeExpired};
 }
 
-module.exports = {AdminError, createAdministration, authStateResetter, authStatusClient};
+module.exports = {AdminError, createAdministration, authStateResetter, authStatusClient, SERVICE_USERS};

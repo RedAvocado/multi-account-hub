@@ -82,6 +82,7 @@ What the hub adds:
 | CLIProxyAPI + key router | Pinned upstream builds with local patches (`upstream/`) so each member can use only the accounts assigned to them. Requests fail closed if routing is unavailable. |
 | `portal/` | Optional website: Google sign-in, setup prompts, connecting accounts, access settings and computers. |
 | `hub-admin.py` | Members, computers and account sharing from the hub's terminal. This is everything a Tailscale-only hub needs. |
+| `workers/` | Optional keys for headless automation, with an admin API to issue and disable them. Workers are not members. See [workers/README.md](workers/README.md). |
 | `watchdog.py`, `portal/run-monitor.cjs` | Availability checks, account sign-in health and Discord alerts. |
 | `onboarding/`, `scripts/configure-t3-usage.cjs` | Client setup the hub serves with its own address filled in. |
 
@@ -513,6 +514,31 @@ curl -s https://hub.example.com/v1/accounts/pause -H "Authorization: Bearer $HUB
 # {"id":"<id>","pausedUntil":"2026-12-05T22:00:00.000Z"}
 ```
 
+### Workers
+
+Automation that runs without a person (batch jobs, agents, servers) gets its
+own kind of key instead of a member and a computer. Set it up once on the hub,
+then restart the gateway:
+
+```bash
+node workers/hub-workers.cjs init                  # a pool on the team's shared accounts
+node workers/hub-workers.cjs admin-key create ops  # prints an admin key, once
+```
+
+The admin key issues and disables worker keys over HTTP:
+
+```bash
+curl -s https://hub.example.com/workers/v1/keys -H "Authorization: Bearer $HUB_WORKER_ADMIN_KEY" \
+  -H 'Content-Type: application/json' -d '{"name": "nightly-batch"}'       # returns the worker key, once
+curl -s -X POST https://hub.example.com/workers/v1/keys/WORKER_ID/disable \
+  -H "Authorization: Bearer $HUB_WORKER_ADMIN_KEY"
+```
+
+A worker key calls the same model endpoints as a computer key and nothing
+else. Workers use the accounts the team shares, never a personal account, and
+they do not appear among members. [workers/README.md](workers/README.md) has
+the full API, the terminal commands and what is stored.
+
 ## Security notes
 
 - **Loopback only.** The proxy, gateway and portal listen on loopback.
@@ -521,6 +547,10 @@ curl -s https://hub.example.com/v1/accounts/pause -H "Authorization: Bearer $HUB
 - **Separate keys.** Computer keys and member routing keys are different. The
   gateway swaps one for the other, so a stolen laptop key can be revoked alone.
   Member keys never leave the hub.
+- **Worker keys.** Worker and admin keys are stored only as hashes. A worker
+  key reaches models and nothing else; an admin key manages worker keys and
+  cannot call models. Workers route through one pool key that never leaves the
+  hub.
 - **Personal accounts stay personal.** They are owner-only for administrators
   too. The router fails closed if routing is unavailable.
 - **Usage and resets.** These are re-authorized on every request. Reset
@@ -538,10 +568,11 @@ curl -s https://hub.example.com/v1/accounts/pause -H "Authorization: Bearer $HUB
 Tests use temporary directories and synthetic credentials:
 
 ```bash
-node --test portal/*.test.cjs tests/*.test.cjs
+node --test portal/*.test.cjs tests/*.test.cjs workers/*.test.cjs
 python3 -m unittest discover -s tests -p '*_test.py'
 python3 tests/gateway_integration.py
 python3 tests/router_integration.py   # needs the built proxy and router
+python3 tests/workers_integration.py  # worker keys end to end; needs the same build
 node tests/portal_preview_fixture.cjs # website preview at http://127.0.0.1:18765
 ```
 

@@ -100,6 +100,30 @@ class MembersTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hub.share(gateway, hub.plugin_config(), lookup, 'claude:private@example.com', 'sam', 'personal')
 
+    def test_the_worker_pool_is_not_a_member_but_follows_team_sharing(self):
+        # The worker pool (see workers/) is a routing identity without a member record.
+        self.state['router']['users'].append({'name': 'workers', 'api-keys': ['POOL_KEY'], 'primary': ['id=codex-team.json'], 'access': []})
+        with self.assertRaises(ValueError):
+            hub.add_member(self.gateway, 'workers', 'workers@example.org', admin=False)
+        self.assertEqual(hub.add_member(self.gateway, 'alex', 'alex@example.org', admin=False), 1)
+        gateway = json.loads(hub.GATEWAY.read_text())
+        lookup = hub.accounts()
+        hub.share(gateway, hub.plugin_config(), lookup, 'claude:private@example.com', 'alex', 'personal')
+        routes = {u['name']: u['primary'] for u in self.state['router']['users']}
+        self.assertEqual(routes['workers'], ['id=codex-team.json'])
+        self.assertIn('id=claude-private.json', routes['alex'])
+        hub.share(gateway, hub.plugin_config(), lookup, 'claude:private@example.com', 'alex', 'team')
+        routes = {u['name']: u['primary'] for u in self.state['router']['users']}
+        self.assertEqual(routes['workers'], ['id=codex-team.json', 'id=claude-private.json'])
+        hub.share(gateway, hub.plugin_config(), lookup, 'claude:private@example.com', 'alex', 'personal')
+        routes = {u['name']: u['primary'] for u in self.state['router']['users']}
+        self.assertEqual(routes['workers'], ['id=codex-team.json'])
+        # A new member's accounts come from a person, even when the pool is listed first.
+        self.state['router']['users'].sort(key=lambda user: user['name'] != 'workers')
+        self.assertEqual(self.state['router']['users'][0]['name'], 'workers')
+        self.state['router']['users'][0]['primary'] = []
+        self.assertEqual(hub.add_member(json.loads(hub.GATEWAY.read_text()), 'robin', 'robin@example.org', admin=False), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

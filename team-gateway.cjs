@@ -4,7 +4,8 @@
 // Gateway in front of the local proxy. It authenticates each caller with a
 // distinct bearer key, exposes only the Codex, Claude, and Gemini endpoints (plus
 // the optional sign-in website), and streams bytes without storing or logging
-// request/response bodies.
+// request/response bodies. Headless workers use their own keys and admin API
+// (see workers/); they are not members.
 const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -17,6 +18,8 @@ const {createUsageHistory} = require('./portal/usage-history-service.cjs');
 const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
+const {createWorkers} = require('./workers/worker-service.cjs');
+const {createWorkerApi} = require('./workers/worker-api.cjs');
 
 const directory = process.env.HUB_GATEWAY_DIR || path.join(process.env.HOME, '.local/share/cliproxy-hub');
 const listenPort = Number(process.env.HUB_GATEWAY_PORT || '18317');
@@ -32,9 +35,16 @@ const active = new Map();
 let activeTotal = 0;
 const perDeviceLimit = 1024;
 const globalLimit = 8192;
+// Workers as a whole may hold half the gateway, so automation cannot crowd members out.
+const workerLimit = 4096;
+let activeWorkers = 0;
+// How often an open worker WebSocket session checks its key is still good.
+const workerRecheckMs = Math.max(100, Number(process.env.HUB_WORKER_RECHECK_MS || '5000') || 5000);
 const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const activity = createActivityUsage({directory});
+const workers = createWorkers({directory});
+const workerApi = createWorkerApi({workers});
 // Burn rates come from the monitor's private usage history (read-only here).
 const administration = createAdministration({directory, authDir});
 const clientUsage = createClientUsage({usage: createUsage({
@@ -109,10 +119,17 @@ function validKey(req) {
     // Gemini-format clients (the Antigravity CLI behind T3's HUB Gemini) send
     // the device key as x-goog-api-key instead of a bearer token.
     const googleKey = req.headers['x-goog-api-key'];
+    // Stock Anthropic clients send their key as x-api-key. Only worker keys
+    // are accepted that way; members and computers keep using bearer tokens.
+    const apiKey = req.headers['x-api-key'];
     const authorization = req.headers.authorization ||
-      (typeof googleKey === 'string' && geminiEndpoint(req) ? `Bearer ${googleKey}` : '');
+      (typeof googleKey === 'string' && geminiEndpoint(req) ? `Bearer ${googleKey}` : '') ||
+      (typeof apiKey === 'string' && workers.claims(apiKey) ? `Bearer ${apiKey}` : '');
     const match = /^Bearer ([A-Za-z0-9_-]{40,128})$/.exec(authorization);
     if (!match) return null;
+    // A worker key routes through the worker pool and is never tried as a
+    // member or computer key. Admin keys cannot call models at all.
+    if (workers.claims(match[1])) return workers.authenticate(match[1]);
     const candidate = crypto.createHash('sha256').update(match[1]).digest();
     const config = JSON.parse(fs.readFileSync(allowedFile, 'utf8'));
     if (!Array.isArray(config.users)) return null;
@@ -167,16 +184,18 @@ function validEndpoint(req, upgrade) {
     geminiEndpoint(req);
 }
 
-function reserve(key) {
+function reserve(key, worker = false) {
   const count = active.get(key) || 0;
-  if (count >= perDeviceLimit || activeTotal >= globalLimit) return null;
+  if (count >= perDeviceLimit || activeTotal >= globalLimit || (worker && activeWorkers >= workerLimit)) return null;
   active.set(key, count + 1);
   activeTotal++;
+  if (worker) activeWorkers++;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     activeTotal--;
+    if (worker) activeWorkers--;
     const remaining = (active.get(key) || 1) - 1;
     if (remaining) active.set(key, remaining); else active.delete(key);
   };
@@ -192,6 +211,13 @@ function backendHeaders(req, upgrade, authorization) {
   headers.authorization = authorization;
   if (upgrade) { headers.connection = 'Upgrade'; headers.upgrade = 'websocket'; }
   return headers;
+}
+
+// Workers keep their own activity ledger and last-used records, apart from members.
+const beginActivity = key => key.kind === 'worker' ? workers.beginActivity(key.worker.id) : activity.begin(key.identity);
+function noteUse(key, req) {
+  if (key.kind === 'worker') workers.note(key.worker.id, clientIp(req.headers));
+  else devices.note(key.id, clientIp(req.headers), key.kind);
 }
 
 function tracksActivity(req) {
@@ -219,6 +245,11 @@ const server = http.createServer((req, res) => {
   }
   // Without a website (for example a Tailscale-only hub), these routes do not exist.
   if (hub.portal && portalEndpoint(req)) { forwardPortal(req, res); return; }
+  if (workerApi.matches(req)) {
+    // A failure here must never take the gateway down for everyone else.
+    workerApi.handle(req, res, clientIp(req.headers)).catch(() => { try { res.destroy(); } catch (_) {} });
+    return;
+  }
   const isUsage = usageEndpoint(req);
   if (!isUsage && !validEndpoint(req, false)) { res.writeHead(404); res.end('Not found'); return; }
   const key = validKey(req);
@@ -226,8 +257,10 @@ const server = http.createServer((req, res) => {
   if (key.scope === 'usage' && !(req.method === 'GET' && req.url === '/v1/usage')) {
     res.writeHead(403); res.end('This key can only read usage'); return;
   }
-  devices.note(key.id,clientIp(req.headers),key.kind);
-  const release = reserve(key.id);
+  // Usage and reset credits belong to members' accounts.
+  if (key.kind === 'worker' && isUsage) { res.writeHead(403); res.end('Worker keys cannot read usage'); return; }
+  noteUse(key, req);
+  const release = reserve(key.id, key.kind === 'worker');
   if (!release) { res.writeHead(429); res.end('Too many active requests'); return; }
   res.on('close', release);
   if (isUsage) {
@@ -240,7 +273,7 @@ const server = http.createServer((req, res) => {
   }
   forwardHttp(req, res, {host: '127.0.0.1', port: backendPort, path: req.url,
     method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '',
-    tracksActivity(req) ? activity.begin(key.identity) : undefined);
+    tracksActivity(req) ? beginActivity(key) : undefined);
 });
 
 server.on('upgrade', (req, client, clientHead) => {
@@ -250,12 +283,19 @@ server.on('upgrade', (req, client, clientHead) => {
   const key = validKey(req);
   if (!key) { rejectedResponse(client); return; }
   if (key.scope === 'usage') { client.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 28\r\nConnection: close\r\n\r\nThis key can only read usage'); return; }
-  devices.note(key.id,clientIp(req.headers),key.kind);
-  const release = reserve(key.id);
+  noteUse(key, req);
+  const release = reserve(key.id, key.kind === 'worker');
   if (!release) { client.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
   client.on('close', release);
-  const finishActivity = activity.begin(key.identity);
-  client.once('close', () => finishActivity());
+  const finishActivity = beginActivity(key);
+  // A failed activity write must never take the gateway down.
+  client.once('close', () => { try { finishActivity(); } catch (_) {} });
+  if (key.kind === 'worker') {
+    // One session can carry many model calls, so a key that is disabled,
+    // deleted or expired ends its open sessions within a few seconds.
+    const recheck = setInterval(() => { if (!key.valid()) client.destroy(); }, workerRecheckMs);
+    client.once('close', () => clearInterval(recheck));
+  }
   const upstream = http.request({host: '127.0.0.1', port: backendPort, path: req.url,
     method: 'GET', headers: backendHeaders(req, true, key.authorization)});
   // Read while the upgrade is pending so a disconnected caller is detected.

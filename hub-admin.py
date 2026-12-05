@@ -41,6 +41,8 @@ AUTH_DIR = HOME / '.cli-proxy-api'
 MANAGEMENT = 'http://127.0.0.1:8317/v0/management'
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,40}')
 KEY = re.compile(r'[A-Za-z0-9_-]{40,128}')
+# Routing identities that are not members (the worker pool, see workers/).
+SERVICE_USERS = {'workers'}
 os.umask(0o077)
 
 
@@ -197,7 +199,10 @@ def sync_enabled():
 def synced_shared_ids(config):
     """The shared (non-personal) accounts everyone uses while sync is on."""
     personal = {i for i, p in read_ownership()['accounts'].items() if isinstance(p, dict) and p.get('visibility') == 'personal'}
+    members = {u.get('name') for u in json.loads(GATEWAY.read_text()).get('users', [])}
     for u in config['users']:
+        if u.get('name') in SERVICE_USERS and u.get('name') not in members:
+            continue
         return sorted({r[3:] for r in u.get('primary', []) + u.get('access', []) if r.startswith('id=')} - personal)
     return []
 
@@ -207,6 +212,8 @@ def add_member(gateway, name, email, admin):
     email = email.strip().lower()
     if not NAME.fullmatch(name):
         raise ValueError('Member names use lowercase letters, numbers, - and _, starting with a letter.')
+    if name in SERVICE_USERS:
+        raise ValueError('That name is reserved for the worker pool.')
     if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email) or len(email) > 254:
         raise ValueError('Invalid email address.')
     if any(u.get('name') == name or str(u.get('email', '')).lower() == email for u in gateway['users']):
@@ -281,7 +288,8 @@ def share(gateway, config, lookup, selector, owner, visibility):
     if isinstance(current, dict) and current.get('owner') not in (None, '', gw['name']):
         raise ValueError(f"This account belongs to {current['owner']}; only its owner can change its sharing.")
     names = [u.get('name') for u in gateway['users']]
-    routed = [u.get('name') for u in config['users']]
+    # A routing identity is a service only while no member has its name.
+    routed = [u.get('name') for u in config['users'] if u.get('name') not in SERVICE_USERS or u.get('name') in names]
     if sorted(names) != sorted(routed) or len(set(names)) != len(names) or not all(rules_ok(u) for u in config['users']):
         raise ValueError('Router members or rules need review before sharing.')
     rule = 'id=' + record['id']
