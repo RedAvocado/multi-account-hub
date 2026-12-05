@@ -721,6 +721,12 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
     return (await authorized(identity)).map(account => ({id: accountId(account), provider: account.provider,
       email: account.email, organization: account.organization, displayName: account.displayName || ''}));
   }
+  // Maps the opaque id from /v1/usage back to the account file, only for an
+  // account this member may use. Callers still authorize the change itself.
+  async function sourceIdForUser(identity, id) {
+    const matches = (await authorized(identity)).filter(account => accountId(account) === id);
+    return matches.length === 1 ? matches[0].id : null;
+  }
   async function getForUser(identity, {refresh = false, id} = {}) {
     const accounts = (await authorized(identity)).filter(account => id === undefined || accountId(account) === id);
     let files;
@@ -811,7 +817,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
     }
     for (const store of [googleProfiles, googleProjects]) for (const key of store.keys()) if (JSON.parse(key)[0] === id) store.delete(key);
   }
-  return {getForUser, listForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
+  return {getForUser, listForUser, sourceIdForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
 }
 
 module.exports = {createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};

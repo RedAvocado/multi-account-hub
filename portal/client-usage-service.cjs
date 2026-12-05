@@ -13,10 +13,13 @@ const USAGE_URLS = {codex: CODEX_USAGE, claude: CLAUDE_USAGE, antigravity: GOOGL
 // account's real project; it answers from its own sanitized reading.
 const GOOGLE_PROJECT = 'hub';
 const {CREDIT_URL, ResetError} = require('./reset-credit-service.cjs');
+const {AdminError} = require('./admin-service.cjs');
+const PAUSE = '/v1/accounts/pause';
+const MAX_PAUSE_MINUTES = 30 * 24 * 60;
 
 function usageEndpoint(req) {
   return (req.method === 'GET' && [ROOT + 'auth-files', '/v1/usage'].includes(req.url)) ||
-    (req.method === 'POST' && [ROOT + 'api-call', ROOT + 'reset-quota'].includes(req.url));
+    (req.method === 'POST' && [ROOT + 'api-call', ROOT + 'reset-quota', PAUSE].includes(req.url));
 }
 
 function json(res, status, value) {
@@ -76,7 +79,22 @@ function providerBody(account) {
     }))};
 }
 
-function createClientUsage({usage, now = Date.now}) {
+// Pause body: {id, minutes} pauses for that long, {id, until} pauses until an
+// ISO time, and {id, until: null} resumes now. `id` is the /v1/usage id.
+function pauseUntil(input, current) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.id !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(input.id)) return undefined;
+  const keys = Object.keys(input).sort().join(',');
+  if (keys === 'id,minutes') {
+    const minutes = input.minutes;
+    if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < 1 || minutes > MAX_PAUSE_MINUTES) return undefined;
+    return new Date(current + Math.round(minutes * 60 * 1000)).toISOString();
+  }
+  if (keys === 'id,until' && (input.until === null || (typeof input.until === 'string' && input.until.length <= 80))) return input.until;
+  return undefined;
+}
+
+function createClientUsage({usage, pause, now = Date.now}) {
   return async (req, res, identity, stillAuthorized) => {
     try {
       if (!identity?.name || !identity?.email) return json(res, 403, {error: 'Usage access unavailable.'});
@@ -91,7 +109,17 @@ function createClientUsage({usage, now = Date.now}) {
       } else {
         let input;
         try { input = await readBody(req); } catch (_) { return json(res, 400, {error: 'Invalid usage request.'}); }
-        if (req.url === ROOT + 'reset-quota') {
+        if (req.url === PAUSE) {
+          const until = pauseUntil(input, now());
+          if (until === undefined) {
+            return json(res, 400, {error: 'Send {"id", "minutes"} to pause (1 minute to 30 days), {"id", "until"} with an ISO time, or {"id", "until": null} to resume.'});
+          }
+          if (!pause) return json(res, 503, {error: 'Pausing is unavailable.'});
+          const source = await usage.sourceIdForUser(identity, input.id);
+          if (!source) return json(res, 404, {error: 'That account is not available.'});
+          const outcome = await pause(identity, {id: source, until});
+          result = {id: input.id, pausedUntil: outcome.pausedUntil};
+        } else if (req.url === ROOT + 'reset-quota') {
           if (!input || Object.keys(input).join(',') !== 'auth_index' || !/^[a-f0-9]{64}$/.test(input.auth_index || '')) {
             return json(res, 400, {error: 'Invalid account selection.'});
           }
@@ -147,8 +175,11 @@ function createClientUsage({usage, now = Date.now}) {
       // Devices and membership may be revoked while provider requests are pending.
       if (!stillAuthorized()) return json(res, 401, {error: 'Unauthorized'});
       json(res, 200, result);
-    } catch (error) { json(res, error instanceof ResetError ? error.status : 503,
-      {error: error instanceof ResetError ? error.message : 'Usage temporarily unavailable.'}); }
+    } catch (error) {
+      // Pause errors explain ownership rules; other admin failures stay generic.
+      const known = error instanceof ResetError || (error instanceof AdminError && req.url === PAUSE);
+      json(res, known ? error.status : 503, {error: known ? error.message : 'Usage temporarily unavailable.'});
+    }
   };
 }
 

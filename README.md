@@ -496,9 +496,22 @@ Each entry in `accounts` has:
 | `renewsAt` | When the subscription renews, if known. |
 | `credits` | `balance`, `usable`, and `grants[]` with each grant's `remaining`, `granted` and `expiresAt` (Codex); Claude reports `extraUsage` instead. |
 | `checkedAt`, `stale` | When the provider was last read; `stale` means the latest read failed or is old. |
+| `pausedUntil` | Present while the account is paused. Paused accounts keep reporting usage. |
 
 Burn rates use the monitor's background history, so they work without the
 website being open.
+
+`POST /v1/accounts/pause` pauses one of those accounts. Send its `id` from
+`/v1/usage` with either `minutes` (1 minute to 30 days) or `until` (an ISO
+time); `"until": null` resumes it now. The same rules as the website apply:
+owners can pause their own accounts, and administrators can pause shared ones.
+Usage-only keys can't pause.
+
+```bash
+curl -s https://hub.example.com/v1/accounts/pause -H "Authorization: Bearer $HUB_KEY" \
+  -H 'Content-Type: application/json' -d '{"id": "<id>", "minutes": 120}'
+# {"id":"<id>","pausedUntil":"2026-12-05T22:00:00.000Z"}
+```
 
 ## Security notes
 

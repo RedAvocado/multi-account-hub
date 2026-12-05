@@ -36,9 +36,10 @@ const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const activity = createActivityUsage({directory});
 // Burn rates come from the monitor's private usage history (read-only here).
+const administration = createAdministration({directory, authDir});
 const clientUsage = createClientUsage({usage: createUsage({
-  admin: createAdministration({directory, authDir}), authDir, history: createUsageHistory({directory}),
-})});
+  admin: administration, authDir, history: createUsageHistory({directory}),
+}), pause: administration.setPause});
 
 function portalEndpoint(req) {
   let url;

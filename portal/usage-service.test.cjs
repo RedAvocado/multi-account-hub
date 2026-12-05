@@ -509,3 +509,15 @@ test('a paused account keeps reporting usage while a disabled one does not', asy
   assert.equal(routing.accounts[paused.id].windows[0].remaining, 76);
   assert.equal(routing.accounts[other.id], undefined);
 });
+
+test('a usage API id maps back to its account file only for a member who may use it', async () => {
+  const account = {id: 'claude.json', provider: 'claude', email: 'claude@example.com', disabled: false};
+  const users = [{name: 'ann', email: 'ann@example.com', enabled: true, editable: true, accounts: [account.id]},
+    {name: 'bob', email: 'bob@example.com', enabled: true, editable: true, accounts: []}];
+  const usage = createUsage({admin: {async snapshot() { return {accounts: [account], users}; }}, details: false,
+    management: async () => { throw new Error('not used'); }});
+  const [listed] = await usage.listForUser({name: 'ann', email: 'ann@example.com'});
+  assert.equal(await usage.sourceIdForUser({name: 'ann', email: 'ann@example.com'}, listed.id), account.id);
+  assert.equal(await usage.sourceIdForUser({name: 'bob', email: 'bob@example.com'}, listed.id), null);
+  assert.equal(await usage.sourceIdForUser({name: 'ann', email: 'ann@example.com'}, 'd'.repeat(64)), null);
+});

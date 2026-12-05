@@ -177,3 +177,48 @@ test('Claude quota reset crossings refresh before the normal poll interval and n
   assert.equal(stale.accounts[0].stale, true, 'failed post-reset reads cannot present pre-reset limits as current');
   assert.equal(stale.accounts[0].checkedAt, reset.accounts[0].checkedAt);
 });
+
+test('the usage API pauses for a set time, until a time, or resumes an account the member may use', async t => {
+  const {AdminError} = require('./admin-service.cjs');
+  const id = 'b'.repeat(64), clock = Date.parse('2026-12-05T20:00:00Z');
+  const calls = [];
+  const usage = {async sourceIdForUser(identity, value) { return identity.name === 'tester' && value === id ? 'claude-file.json' : null; }};
+  const pause = async (identity, input) => {
+    calls.push([identity.name, input]);
+    if (input.until === 'forbidden') throw new AdminError(403, 'Only the account owner or an administrator can pause this account.');
+    return {ok: true, pausedUntil: input.until};
+  };
+  const handler = createClientUsage({usage, pause, now: () => clock});
+  let enabled = true;
+  const server = http.createServer((req, res) => {
+    if (!usageEndpoint(req)) { res.writeHead(404); res.end(); return; }
+    void handler(req, res, {name: 'tester', email: 'tester@example.com'}, () => enabled);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const send = body => fetch(`http://127.0.0.1:${server.address().port}/v1/accounts/pause`,
+    {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+
+  let reply = await send({id, minutes: 90});
+  assert.equal(reply.status, 200);
+  assert.deepEqual(await reply.json(), {id, pausedUntil: '2026-12-05T21:30:00.000Z'});
+  assert.deepEqual(calls.at(-1), ['tester', {id: 'claude-file.json', until: '2026-12-05T21:30:00.000Z'}],
+    'the account file name is looked up on the hub and never comes from the caller');
+  reply = await send({id, until: '2026-12-06T08:00:00Z'});
+  assert.equal((await reply.json()).pausedUntil, '2026-12-06T08:00:00Z');
+  reply = await send({id, until: null});
+  assert.deepEqual(await reply.json(), {id, pausedUntil: null});
+
+  const before = calls.length;
+  for (const body of [{id, minutes: 0}, {id, minutes: 30 * 24 * 60 + 1}, {id, minutes: '60'}, {id},
+    {id, minutes: 5, until: null}, {id: 'claude-file.json', minutes: 5}, {id, minutes: 5, extra: 1}, []]) {
+    assert.equal((await send(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await send({id: 'c'.repeat(64), minutes: 5})).status, 404, 'accounts the member cannot use are not found');
+  assert.equal(calls.length, before, 'rejected requests never reach the pause');
+  reply = await send({id, until: 'forbidden'});
+  assert.equal(reply.status, 403, 'ownership rules from the website still apply');
+  assert.match((await reply.json()).error, /owner or an administrator/);
+  enabled = false;
+  assert.equal((await send({id, minutes: 5})).status, 401);
+});
