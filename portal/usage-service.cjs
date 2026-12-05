@@ -359,10 +359,12 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
         if (error.code !== 'EEXIST') return null;
         try {
           const stat = await fs.promises.stat(lock);
+          // An old lock is abandoned even when it is empty or unreadable: a
+          // process stopped between creating it and writing its token would
+          // otherwise block this account's usage reads forever.
           if (Date.now() - stat.mtimeMs > LOCK_STALE) {
-            const current = JSON.parse(await fs.promises.readFile(lock, 'utf8'));
             const check = await fs.promises.stat(lock);
-            if (check.ino === stat.ino && check.mtimeMs === stat.mtimeMs && current?.token) await fs.promises.unlink(lock);
+            if (check.ino === stat.ino && check.mtimeMs === stat.mtimeMs) await fs.promises.unlink(lock);
           }
         } catch (_) {}
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -424,7 +426,10 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
     return JSON.parse(result.body);
   }
   function accountContext(account, files) {
-    const matches = files.filter(file => file.id === account.id && file.type === account.provider && file.disabled !== true);
+    // A paused account is disabled in the proxy only so it receives no
+    // requests; its quota can still be read and should keep reporting.
+    const matches = files.filter(file => file.id === account.id && file.type === account.provider &&
+      (file.disabled !== true || Boolean(account.pausedUntil)));
     if (matches.length !== 1 || !/^[a-zA-Z0-9_-]{1,128}$/.test(matches[0].auth_index || '')) throw new Error('account unavailable');
     const index = matches[0].auth_index;
     const header = {Authorization: 'Bearer $TOKEN$', Accept: 'application/json'};

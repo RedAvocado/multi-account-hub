@@ -460,3 +460,52 @@ test('slow credit reads cannot advance a pre-reset quota observation beyond its 
     assert.equal(accountQuota.resetCredits,undefined);
   } finally {fs.rmSync(authDir,{recursive:true,force:true});}
 });
+
+test('an abandoned empty Claude usage lock does not block quota reads forever', async t => {
+  const authDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-empty-lock-'));
+  t.after(() => fs.rmSync(authDir, {recursive: true, force: true}));
+  const account = {id: 'claude.json', provider: 'claude', email: 'claude@example.com', disabled: false};
+  const admin = {snapshot: async () => ({accounts: [account], users: [{enabled: true, editable: true, accounts: [account.id]}]})};
+  let calls = 0;
+  const management = async endpoint => {
+    if (endpoint === 'auth-files') return {files: [{id: account.id, type: 'claude', auth_index: 'claude'}]};
+    calls++;
+    return {status_code: 200, body: JSON.stringify({seven_day: {utilization: 31, resets_at: '2099-01-01T00:00:00Z'}})};
+  };
+  const key = JSON.stringify([account.id, account.provider, account.email, account.personal]);
+  const cacheDir = path.join(authDir, '.claude-usage-cache');
+  fs.mkdirSync(cacheDir, {mode: 0o700});
+  const lock = path.join(cacheDir, `${require('node:crypto').createHash('sha256').update(key).digest('hex')}.json.lock`);
+  // A process stopped between creating the lock and writing its token.
+  fs.writeFileSync(lock, '');
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  fs.utimesSync(lock, old, old);
+  const usage = createUsage({admin, authDir, management, details: false});
+  const result = (await usage.getForRouting()).accounts[account.id];
+  assert.equal(calls, 1, 'the abandoned lock is cleared and the provider is read');
+  assert.equal(result.windows[0].remaining, 69);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('a paused account keeps reporting usage while a disabled one does not', async t => {
+  const authDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-paused-usage-'));
+  t.after(() => fs.rmSync(authDir, {recursive: true, force: true}));
+  const paused = {id: 'paused.json', provider: 'claude', email: 'paused@example.com', disabled: false,
+    pausedUntil: '2099-01-01T00:00:00.000Z'};
+  const other = {id: 'other.json', provider: 'claude', email: 'other@example.com', disabled: false, pausedUntil: null};
+  const admin = {snapshot: async () => ({accounts: [paused, other], users: [{enabled: true, editable: true, accounts: [paused.id, other.id]}]})};
+  const reads = [];
+  const management = async (endpoint, input) => {
+    // The proxy marks both auth files disabled: one is paused, the other is
+    // disabled outside the hub's pause feature.
+    if (endpoint === 'auth-files') return {files: [{id: paused.id, type: 'claude', auth_index: 'paused', disabled: true},
+      {id: other.id, type: 'claude', auth_index: 'other', disabled: true}]};
+    reads.push(input.auth_index);
+    return {status_code: 200, body: JSON.stringify({seven_day: {utilization: 24, resets_at: '2099-01-01T00:00:00Z'}})};
+  };
+  const usage = createUsage({admin, authDir, management, details: false});
+  const routing = await usage.getForRouting();
+  assert.deepEqual(reads, ['paused']);
+  assert.equal(routing.accounts[paused.id].windows[0].remaining, 76);
+  assert.equal(routing.accounts[other.id], undefined);
+});
