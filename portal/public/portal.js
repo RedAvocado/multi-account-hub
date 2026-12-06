@@ -581,6 +581,63 @@ if (adminList) {
     if (className) node.className = className;
     return node;
   };
+  // Allowlist an email and hand its one-time password to the person. The
+  // password is shown here once; the hub keeps only a hash of it.
+  const passwordResult = element('div', undefined, 'otp-result'); passwordResult.hidden = true;
+  function showOneTimePassword(result) {
+    passwordResult.replaceChildren();
+    const who = result.created ? `${result.email} can now sign in.` : `New one-time password for ${result.email}.`;
+    const code = element('code', result.oneTimePassword, 'otp-code');
+    const copy = element('button', 'Copy', 'secondary small'); copy.type = 'button';
+    const copied = element('span', '', 'status');
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(result.oneTimePassword); copied.textContent = 'Copied.'; }
+      catch (_) { copied.textContent = 'Select the password and copy it.'; }
+    });
+    const done = element('button', 'Done', 'secondary small'); done.type = 'button';
+    done.addEventListener('click', () => { passwordResult.hidden = true; passwordResult.replaceChildren(); });
+    const row = element('div', undefined, 'member-actions'); row.append(copy, done, copied);
+    passwordResult.append(element('p', who), code, element('p',
+      `Send it to them privately. It works once, until ${pauseTime(result.expires)}, and they choose their own password when they use it. It won't be shown again.`, 'note'),
+      ...(result.enabled ? [] : [element('p', 'Their access is off until they have at least one account. Assign one below, then restore their access.', 'error')]), row);
+    passwordResult.hidden = false;
+    passwordResult.scrollIntoView({block: 'nearest'});
+  }
+  const allowCard = element('section', undefined, 'member-card allow-card');
+  const allowForm = element('form'); allowForm.autocomplete = 'off';
+  const allowFields = element('div', undefined, 'fields');
+  const field = (id, labelText, input) => { const wrap = element('div'); const label = element('label', labelText); label.htmlFor = id; input.id = id; wrap.append(label, input); return wrap; };
+  const allowEmail = element('input'); allowEmail.type = 'email'; allowEmail.required = true; allowEmail.maxLength = 254; allowEmail.spellcheck = false; allowEmail.placeholder = 'name@example.com';
+  const allowName = element('input'); allowName.type = 'text'; allowName.maxLength = 41; allowName.spellcheck = false; allowName.placeholder = 'jordan';
+  allowFields.append(field('allow-email', 'Email', allowEmail), field('allow-name', 'Hub name (new people only)', allowName));
+  let nameEdited = false;
+  allowName.addEventListener('input', () => { nameEdited = true; });
+  allowEmail.addEventListener('input', () => {
+    if (nameEdited) return;
+    allowName.value = allowEmail.value.split('@')[0].toLowerCase().replace(/[^a-z0-9_-]/g, '').replace(/^[^a-z]+/, '').slice(0, 41);
+  });
+  const allowAdmin = element('label', undefined, 'account'); const allowAdminBox = element('input'); allowAdminBox.type = 'checkbox';
+  allowAdmin.append(allowAdminBox, element('span', 'Make them an administrator'));
+  const allowSubmit = element('button', 'Allow and create one-time password'); allowSubmit.type = 'submit';
+  const allowActions = element('div', undefined, 'member-actions'); allowActions.append(allowSubmit);
+  allowForm.append(allowFields, allowAdmin, allowActions);
+  allowCard.append(element('h3', 'Allow someone to sign in'),
+    element('p', 'Only allowed emails can sign in, with Google or with an email and password. Adding a new email makes them a hub member with the team\'s shared accounts. For someone already listed, this makes a new one-time password.', 'note'),
+    allowForm, passwordResult);
+  adminList.before(allowCard);
+  allowForm.addEventListener('submit', async event => {
+    event.preventDefault(); adminStatus.textContent = ''; allowSubmit.disabled = true;
+    try {
+      const result = await post('/portal/admin/members', {email: allowEmail.value.trim(), name: allowName.value.trim(), admin: allowAdminBox.checked});
+      allowForm.reset(); nameEdited = false;
+      showOneTimePassword(result);
+      await loadAccess();
+    } catch (error) { adminStatus.textContent = error.message; }
+    allowSubmit.disabled = false;
+  });
+  const passwordLabel = status => status?.state === 'set' ? 'Password sign-in on'
+    : status?.state === 'pending' ? `One-time password not used yet · expires ${pauseTime(status.expires)}`
+    : status?.state === 'expired' ? 'One-time password expired' : status?.state === 'unavailable' ? 'Password status unavailable' : 'Google sign-in only';
   async function loadAccess() {
     const response = await fetch('/portal/admin', {credentials: 'same-origin'});
     const data = await response.json();
@@ -671,7 +728,7 @@ if (adminList) {
       const header = element('div', undefined, 'member-heading');
       const name = user.name.charAt(0).toUpperCase() + user.name.slice(1);
       const details = element('div');
-      details.append(element('h3', name), element('p', user.email, 'member-email'));
+      details.append(element('h3', name), element('p', user.email, 'member-email'), element('p', passwordLabel(user.password), 'member-email password-state'));
       header.append(details, element('span', (user.owner ? 'Owner · ' : user.role === 'admin' ? 'Admin · ' : '') + (user.enabled ? 'Active' : 'Access off'), user.enabled ? 'badge' : 'badge muted'));
       card.append(header);
       const form = element('form');
@@ -707,6 +764,24 @@ if (adminList) {
           } catch (error) { adminStatus.textContent = error.message; toggle.disabled = false; }
         });
         actions.append(toggle);
+      }
+      const issue = element('button', user.password?.state === 'set' ? 'Reset password' : user.password?.state === 'none' ? 'Create one-time password' : 'New one-time password', 'secondary'); issue.type = 'button';
+      issue.addEventListener('click', async () => {
+        if (user.password?.state === 'set' && !confirm(`Reset ${name}'s password? They will be signed out of password sessions and need the new one-time password.`)) return;
+        issue.disabled = true; adminStatus.textContent = '';
+        try { showOneTimePassword(await post('/portal/admin/password', {user: user.name, action: 'issue'})); await loadAccess(); }
+        catch (error) { adminStatus.textContent = error.message; issue.disabled = false; }
+      });
+      actions.append(issue);
+      if (user.password && !['none', 'unavailable'].includes(user.password.state)) {
+        const removePassword = element('button', 'Turn off password sign-in', 'secondary'); removePassword.type = 'button';
+        removePassword.addEventListener('click', async () => {
+          if (!confirm(`Turn off password sign-in for ${name}? They can still sign in with Google if their address allows it.`)) return;
+          removePassword.disabled = true; adminStatus.textContent = '';
+          try { await post('/portal/admin/password', {user: user.name, action: 'remove'}); await loadAccess(); adminStatus.textContent = `${name} can no longer sign in with a password.`; }
+          catch (error) { adminStatus.textContent = error.message; removePassword.disabled = false; }
+        });
+        actions.append(removePassword);
       }
       form.append(actions);
       form.addEventListener('submit', async event => {

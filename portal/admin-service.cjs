@@ -102,7 +102,7 @@ const MAX_PAUSE_MS = 30 * 24 * 60 * 60 * 1000;
 const SERVICE_USERS = new Set(['workers']);
 
 function createAdministration({directory, authDir, management = managementClient(authDir), resetAuthState = authStateResetter(authDir),
-  setAuthDisabled = authStatusClient(authDir), now = Date.now}) {
+  setAuthDisabled = authStatusClient(authDir), proxyApi = managementApi(authDir), now = Date.now}) {
   const usersFile = path.join(directory, 'gateway-users.json');
   const policiesFile = path.join(directory, 'account-ownership.json');
   const syncFile = path.join(directory, 'access-sync.json');
@@ -391,6 +391,70 @@ function createAdministration({directory, authDir, management = managementClient
       return {ok: true};
     });
   }
+  // Allowlist a new person: create a member with a private routing key, as
+  // hub-admin.py add-member does. They get the team's shared accounts and can
+  // sign in with Google or with a password once one is issued. A member with
+  // no shared accounts starts with access off until an administrator assigns some.
+  function addMember(input) {
+    return serialize(async () => {
+      if (!input || typeof input !== 'object' || Array.isArray(input) ||
+          Object.keys(input).sort().join(',') !== 'admin,email,name' || typeof input.admin !== 'boolean' ||
+          typeof input.email !== 'string' || typeof input.name !== 'string') throw new AdminError(400, 'Invalid member.');
+      const email = input.email.trim().toLowerCase(), name = input.name.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new AdminError(400, 'Enter a valid email address.');
+      if (!/^[a-z][a-z0-9_-]{0,40}$/.test(name)) throw new AdminError(400, 'Names use lowercase letters, numbers, - and _, starting with a letter.');
+      if (SERVICE_USERS.has(name)) throw new AdminError(400, 'That name is reserved for the worker pool.');
+      const document = gatewayDocument();
+      if (document.users.some(user => user.name === name)) throw new AdminError(409, 'Someone already uses that name.');
+      if (document.users.some(user => String(user.email || '').toLowerCase() === email)) throw new AdminError(409, 'That email is already allowed.');
+      const config = validateConfig(await management('GET'));
+      if (config.users.some(user => user.name === name)) throw new AdminError(409, 'The account router already has someone with that name; review it with the administrator tool.');
+      const accounts = readAccounts();
+      let shared;
+      if (readSync()) {
+        const members = new Set(document.users.map(user => user.name));
+        const first = config.users.find(user => !(SERVICE_USERS.has(user.name) && !members.has(user.name)));
+        shared = first ? sharedIds(selectedIds(first) || [], accounts) : [];
+      } else {
+        shared = accounts.filter(account => account.visibility === 'team' && !account.disabled).map(account => account.id);
+      }
+      shared = [...new Set(shared)].filter(id => accounts.some(account => account.id === id)).sort();
+      const keysDir = path.join(directory, 'team-keys');
+      fs.mkdirSync(keysDir, {recursive: true, mode: 0o700});
+      const key = crypto.randomBytes(32).toString('base64url');
+      const keyFile = path.join(keysDir, `${name}.key`);
+      try { fs.writeFileSync(keyFile, key + '\n', {mode: 0o600, flag: 'wx'}); }
+      catch (_) { throw new AdminError(409, 'A routing key already exists for that name; review it with the administrator tool.'); }
+      let keys;
+      try {
+        const listed = await proxyApi('GET', 'api-keys');
+        keys = listed?.['api-keys'];
+        if (!Array.isArray(keys)) throw new Error('keys unavailable');
+        await proxyApi('PUT', 'api-keys', [...keys, key]);
+      } catch (_) {
+        fs.rmSync(keyFile, {force: true});
+        throw new AdminError(503, 'Account management is temporarily unavailable.');
+      }
+      try {
+        config.users.push({name, 'api-keys': [key], primary: shared.map(id => 'id=' + id), access: []});
+        await management('PATCH', {users: config.users});
+      } catch (_) {
+        try { await proxyApi('PUT', 'api-keys', keys); } catch (_) { /* The unused key grants nothing without a member. */ }
+        fs.rmSync(keyFile, {force: true});
+        throw new AdminError(503, 'Account management is temporarily unavailable.');
+      }
+      const enabled = shared.length > 0;
+      document.users.push({name, email, role: input.admin ? 'admin' : 'member', enabled, keyHash: crypto.createHash('sha256').update(key).digest('hex')});
+      const temporary = path.join(directory, `.gateway-admin-${crypto.randomBytes(16).toString('hex')}.tmp`);
+      try {
+        fs.writeFileSync(temporary, JSON.stringify(document, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+        fs.renameSync(temporary, usersFile);
+      } finally {
+        try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      return {name, email, enabled, accounts: shared.length};
+    });
+  }
   function mine(identity) {
     return snapshot().then(data => {
       let health={};
@@ -575,7 +639,7 @@ function createAdministration({directory, authDir, management = managementClient
       return resumed;
     });
   }
-  return {snapshot, setPermissions, setSync, setEnabled, mine, setVisibility, claimAccount, setPause, resumeExpired};
+  return {snapshot, setPermissions, setSync, setEnabled, addMember, mine, setVisibility, claimAccount, setPause, resumeExpired};
 }
 
 module.exports = {AdminError, createAdministration, authStateResetter, authStatusClient, SERVICE_USERS};

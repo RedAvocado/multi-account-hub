@@ -225,7 +225,7 @@ Antigravity CLI; Grok models appear under **HUB Codex**.
 |  | Tailscale only | Website |
 | --- | --- | --- |
 | Who can reach it | Devices on your tailnet | Anyone on the internet (every request still needs a key) |
-| Signing in | None; the hub admin issues keys | Google Workspace accounts on your domain |
+| Signing in | None; the hub admin issues keys | Google Workspace accounts on your domain, plus emails an admin allows (Google or password) |
 | Connecting a computer | `hub-admin.py add-device`, then `setup.sh --key` | Paste the setup prompt from the website |
 | Connecting provider accounts | Hub terminal, then `hub-admin.py share` | In the browser |
 | Extra services | none | Cloudflare Tunnel, Google OAuth client |
@@ -468,6 +468,16 @@ whole team, personal accounts still stay with their owners, and new members
 get the same list. Per-person edits (website or `grant`/`revoke`/`set`) are
 refused until it is turned off; turning it off keeps everyone's current accounts.
 
+Administrators can allow people in from the website: under **Admin → Allow
+someone to sign in**, enter an email (and a hub name for someone new). Only
+allowed emails can sign in, with Google or with an email and password. A new
+email becomes a member with the team's shared accounts, like `add-member`, and
+can use Google sign-in even outside your workspace domain. Each allow creates a
+one-time password, shown once, that works for 72 hours. The person signs in
+with it, chooses their own password (12 characters or more), and the one-time
+password stops working. **Reset password** issues a new one-time password and
+signs out their password sessions; **Turn off password sign-in** removes it.
+
 To take an account out of use for a while, choose a duration under **Pause an
 account** (administrators, for shared accounts) or next to it under **Your
 accounts** (owners). Nobody uses a paused account until the pause ends, when
@@ -567,6 +577,11 @@ the full API, the terminal commands and what is stored.
 - **Website sessions.** Google sign-in binds the first verified Google account
   for each email. Sessions last seven days. Setup codes and login links are
   single-use, expire after two hours, and are stored only as hashes.
+- **Passwords.** Email sign-in works only for allowlisted, enabled members.
+  Passwords and one-time passwords are stored only as scrypt hashes in
+  `portal-passwords.json`. Five failed attempts lock an email for 15 minutes
+  (with per-address and overall limits too), and changing or removing a
+  password ends the sessions that used it.
 
 ## Development
 

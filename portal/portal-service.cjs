@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const {AdminError} = require('./admin-service.cjs');
 const {ConnectError} = require('./claude-connect-service.cjs');
 const {consumeLoginLink} = require('./login-link-service.cjs');
+const {createPasswords, PasswordError} = require('./password-service.cjs');
 
 const BROWSER_COOKIE = '__Host-ddhub_oauth';
 const SESSION_COOKIE = '__Host-ddhub_session';
@@ -36,7 +37,8 @@ function browserCookie(name, value, seconds) {
   return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${seconds}`;
 }
 
-function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, metrics, claudeConnect, providerConnect, devices, notifyDevice, now = Date.now}) {
+function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, metrics, claudeConnect, providerConnect, devices, notifyDevice, passwords: passwordStore, now = Date.now}) {
+  const passwords = passwordStore || createPasswords({directory, now});
   // Each site is a public address for this same website. Sign-in, CSRF and
   // redirects stay on the address the browser used.
   const sites = (siteList || [{origin, callbackOrigin, callbackPath}]).map(site => {
@@ -146,10 +148,11 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
 
   function bindIdentity(identity) {
     if (!identity || typeof identity.email !== 'string' || identity.email_verified !== true ||
-        typeof identity.hd !== 'string' || !identity.hd.trim() ||
         typeof identity.sub !== 'string' || !/^[A-Za-z0-9_-]{1,255}$/.test(identity.sub)) return null;
     const email = identity.email.toLowerCase();
-    if (!email.endsWith('@' + workspaceDomain)) return null;
+    // Workspace addresses must come from the workspace itself. Any other
+    // verified Google address signs in only once an administrator allowlists it.
+    if (email.endsWith('@' + workspaceDomain) && (typeof identity.hd !== 'string' || !identity.hd.trim())) return null;
     const user = allowedUser(email);
     if (!user) return null;
     let bindings = {};
@@ -179,6 +182,8 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
     if (!value || value.expires <= now()) return null;
     const user = allowedUser(value.email);
     if (!user || user.name !== value.name) return null;
+    // A password session lasts only while the password it used is unchanged.
+    if (value.authMethod === 'password') return passwords.sessionValid(value.email, value.credential) ? user : null;
     try {
       const bindings = JSON.parse(fs.readFileSync(bindingsFile, 'utf8'));
       if (!bindings || Array.isArray(bindings) || typeof bindings !== 'object') return null;
@@ -222,7 +227,12 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
   }
   function page(current, message = '', siteOrigin = sites[0].origin) {
     if (!current) {
-      return shell('Multi-Account Hub', `<main class="welcome"><section class="card hero">${brand()}<h1>Every Claude and Codex account, one hub.</h1><p>Sign in with your ${escapeHtml(workspaceDomain)} Google account to see usage, connect a computer, or add an account.</p><a class="button" href="/sign-in">Sign in with Google</a>${message ? `<p class="error">${escapeHtml(message)}</p>` : ''}</section></main>`);
+      return shell('Multi-Account Hub', `<main class="welcome"><section class="card hero">${brand()}<h1>Every Claude and Codex account, one hub.</h1><p>Sign in with your ${escapeHtml(workspaceDomain)} Google account, or with the email your administrator allowed, to see usage, connect a computer, or add an account.</p><a class="button" href="/sign-in">Sign in with Google</a>${message ? `<p class="error">${escapeHtml(message)}</p>` : ''}`
+        + `<p class="sign-in-divider"><span>or</span></p><form id="password-form" class="password-form" autocomplete="on" novalidate><label for="login-email">Email</label><input id="login-email" name="email" type="email" autocomplete="username" spellcheck="false" maxlength="254" required>`
+        + `<label for="login-password">Password or one-time password</label><input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>`
+        + `<div id="new-password-fields" hidden><p class="note">Choose your own password to finish signing in. Your one-time password stops working once you do. Use at least 12 characters.</p><label for="login-new-password">New password</label><input id="login-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"><label for="login-confirm-password">Confirm new password</label><input id="login-confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"></div>`
+        + `<button id="password-submit" type="submit" class="secondary">Sign in with email</button><p id="password-status" class="status" role="status"></p></form>`
+        + `<p class="note">Email sign-in works only for addresses an administrator has allowed. Ask them for a one-time password if you don't have one.</p></section></main>`, '<script src="/password-login.js" defer></script>');
     }
     const admin = current.isAdmin ? `<section class="card" id="admin"><h2>Team access</h2><p class="lead">Choose which shared accounts each person can use. Personal accounts stay with their owners.</p><div id="admin-list"><p class="muted">Loading access settings…</p></div><p id="admin-status" class="status" role="status"></p></section><section class="card" id="admin-devices"><div class="card-heading"><div><h2>Computers</h2><p class="lead">Registered computers and the address each was last seen from.</p></div><button id="devices-refresh" type="button" class="secondary small">Refresh</button></div><div id="devices-list"><p class="muted">Loading computers…</p></div><p class="note">The hub computer may also use a direct local connection, which is not listed. Addresses can change and are never used as an access rule.</p><p id="devices-status" class="status" role="status"></p></section>` : '';
     return shell('Multi-Account Hub', `<header class="topbar">${brand()}<div class="session"><a class="button secondary small" href="/analytics">Analytics</a><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><button id="logout" type="button" class="secondary small">Sign out</button></div></header><main>`
@@ -376,6 +386,41 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           if (!establishSession(res, user)) return json(res, 503, {error: 'Sign-in is busy. Please try again.'});
           return json(res, 200, {ok: true});
         } catch (_) { return json(res, 401, {error: 'This sign-in link is no longer valid.'}); }
+      }
+      if (req.method === 'GET' && url.pathname === '/password-login.js' && !url.search) {
+        return respond(res, 200, fs.readFileSync(path.join(staticDir, 'password-login.js')), 'text/javascript; charset=utf-8');
+      }
+      // Email and password, for allowlisted members only. A one-time password
+      // is exchanged for the member's own password in the same request.
+      if (req.method === 'POST' && url.pathname === '/portal/password-login' && !url.search) {
+        if (req.headers.origin !== origin || !(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res, 403, {error: 'Invalid sign-in request.'});
+        if (sessions.size >= MAX_ENTRIES) return json(res, 503, {error: 'Sign-in is busy. Please try again.'});
+        let input;
+        try { input = await readJson(req); } catch (_) { return json(res, 400, {error: 'Invalid sign-in request.'}); }
+        const keys = Object.keys(input).sort().join(',');
+        if (!['email,password', 'email,newPassword,password'].includes(keys) || typeof input.email !== 'string' ||
+            typeof input.password !== 'string' || (input.newPassword !== undefined && typeof input.newPassword !== 'string')) {
+          return json(res, 400, {error: 'Invalid sign-in request.'});
+        }
+        const email = input.email.trim().toLowerCase().slice(0, 254);
+        const address = typeof req.headers['x-hub-client-ip'] === 'string' ? req.headers['x-hub-client-ip'].slice(0, 64) : 'direct';
+        if (!passwords.allowed(email, address)) return json(res, 429, {error: 'Too many attempts. Wait 15 minutes and try again.'});
+        const incorrect = () => { passwords.failed(email, address); return json(res, 401, {error: 'That email and password do not match an allowed account.'}); };
+        try {
+          const credential = await passwords.verify(email, input.password);
+          const user = credential ? allowedUser(email) : null;
+          if (!credential || !user) return incorrect();
+          let id = credential.id;
+          if (credential.kind === 'otp') {
+            if (input.newPassword === undefined) return json(res, 409, {error: 'Choose your own password to finish signing in.', needsNewPassword: true});
+            id = await passwords.setPassword(email, input.newPassword, credential.id);
+          } else if (input.newPassword !== undefined) return json(res, 400, {error: 'Sign in first, then ask an administrator to reset your password.'});
+          passwords.succeeded(email);
+          if (!establishSession(res, {email, name: user.name, subject: null, authMethod: 'password', credential: id})) return json(res, 503, {error: 'Sign-in is busy. Please try again.'});
+          return json(res, 200, {ok: true});
+        } catch (error) {
+          return error instanceof PasswordError ? json(res, error.status, {error: error.message}) : json(res, 503, {error: 'Sign-in is temporarily unavailable.'});
+        }
       }
       if (req.method === 'GET' && url.pathname === '/portal.css' && !url.search) {
         return respond(res, 200, fs.readFileSync(path.join(staticDir, 'portal.css')), 'text/css; charset=utf-8');
@@ -555,7 +600,12 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
         if (!admin) return json(res, 503, {error: 'Account management is temporarily unavailable.'});
         if (req.method === 'POST' && (req.headers.origin !== origin || !equals(req.headers['x-hub-csrf'], current.csrf))) return json(res, 403, {error: 'Sign in again.'});
         try {
-          if (req.method === 'GET' && url.pathname === '/portal/admin') return json(res, 200, await admin.snapshot());
+          if (req.method === 'GET' && url.pathname === '/portal/admin') {
+            const data = await admin.snapshot();
+            let statuses;
+            try { statuses = data.users.map(user => passwords.status(user.email)); } catch (_) { statuses = data.users.map(() => ({state: 'unavailable'})); }
+            return json(res, 200, {...data, users: data.users.map((user, index) => ({...user, password: statuses[index]}))});
+          }
           if (req.method !== 'POST') return json(res, 404, {error: 'Not found.'});
           if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res, 400, {error: 'Invalid request.'});
           const input = await readJson(req);
@@ -563,6 +613,38 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
             : url.pathname === '/portal/admin/sync' ? admin.setSync(input) : admin.setEnabled(input, current)));
         } catch (error) {
           return error instanceof AdminError ? json(res, error.status, {error: error.message}) : json(res, 503, {error: 'Account management is temporarily unavailable.'});
+        }
+      }
+      // Allowlist an email (creating the member if needed) and issue its
+      // one-time password, or reset or remove a member's password sign-in.
+      if (req.method === 'POST' && (url.pathname === '/portal/admin/members' || url.pathname === '/portal/admin/password') && !url.search) {
+        const current = session(req);
+        if (!current || !current.isAdmin) return json(res, 403, {error: 'Administrator access is required.'});
+        if (!admin) return json(res, 503, {error: 'Account management is temporarily unavailable.'});
+        if (req.headers.origin !== origin || !equals(req.headers['x-hub-csrf'], current.csrf)) return json(res, 403, {error: 'Sign in again.'});
+        if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res, 400, {error: 'Invalid request.'});
+        try {
+          const input = await readJson(req);
+          if (url.pathname === '/portal/admin/members') {
+            const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+            const existing = users().find(user => String(user.email || '').toLowerCase() === email);
+            let member;
+            if (existing) member = {name: existing.name, email, enabled: existing.enabled === true, created: false};
+            else member = {...await admin.addMember(input), created: true};
+            const issued = await passwords.issue(member.email);
+            return json(res, 200, {...member, oneTimePassword: issued.password, expires: issued.expires});
+          }
+          if (Object.keys(input).sort().join(',') !== 'action,user' || !['issue', 'remove'].includes(input.action) ||
+              typeof input.user !== 'string' || !/^[a-z][a-z0-9_-]{0,40}$/.test(input.user)) return json(res, 400, {error: 'Invalid request.'});
+          const matches = users().filter(user => user.name === input.user && typeof user.email === 'string');
+          if (matches.length !== 1) return json(res, 404, {error: 'Team member not found.'});
+          const email = matches[0].email.toLowerCase();
+          if (input.action === 'remove') { await passwords.remove(email); return json(res, 200, {ok: true}); }
+          const issued = await passwords.issue(email);
+          return json(res, 200, {name: matches[0].name, email, enabled: matches[0].enabled === true, oneTimePassword: issued.password, expires: issued.expires});
+        } catch (error) {
+          return error instanceof AdminError || error instanceof PasswordError ? json(res, error.status, {error: error.message})
+            : json(res, 503, {error: 'Account management is temporarily unavailable.'});
         }
       }
       if (req.method === 'POST' && url.pathname === '/portal/setup-code' && !url.search) {
