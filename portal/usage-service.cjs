@@ -22,8 +22,10 @@ const COOLDOWN_MAX = 15 * 60 * 1000;
 // (Grok through xAI) are listed without quota, and the router weighs them
 // evenly instead of by remaining quota.
 const QUOTA_PROVIDERS = new Set(['codex', 'claude', 'antigravity']);
-// Google (Antigravity) accounts: the proxy sends requests to the daily
-// endpoint first and production as a fallback, so quota is read from both.
+// Google (Antigravity) accounts. Google's own CLI (agy /usage) reads quota
+// from the daily host only, and so does the hub. Production keeps a separate
+// pool that is not the one Antigravity reports; it is read only when the daily
+// host answers without any Gemini quota.
 const GOOGLE_ENDPOINTS = ['https://daily-cloudcode-pa.googleapis.com', 'https://cloudcode-pa.googleapis.com'];
 // Google returns the Gemini group (gemini-5h and gemini-weekly) in the quota
 // summary only to a versioned Antigravity CLI User-Agent (1.5.13 or later);
@@ -630,16 +632,23 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
         if (typeof project !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(project)) throw new Error('account unavailable');
         googleProjects.set(usageKey(account), project);
       }
-      const bodies = {summaries: [], models: []};
-      const read = async (list, url) => { try { list.push(await upstream(index, url, header, {project})); } catch (_) {} };
-      await Promise.all(GOOGLE_ENDPOINTS.map(endpoint => read(bodies.summaries, `${endpoint}/v1internal:retrieveUserQuotaSummary`)));
-      const checkedAt = now();
-      let result = parseGoogle(bodies, checkedAt);
-      if (!result.windows.length) {
-        await Promise.all(GOOGLE_ENDPOINTS.map(endpoint => read(bodies.models, `${endpoint}/v1internal:fetchAvailableModels`)));
-        result = parseGoogle(bodies, checkedAt);
+      // Read one source at a time, in the order Google's CLI trusts them, and
+      // never mix pools: the daily summary, then production's summary, then
+      // the per-model catalogs. If the daily host fails outright, keep the
+      // previous reading instead of reporting production's different pool.
+      const [daily, production] = GOOGLE_ENDPOINTS;
+      const sources = [['summaries', 'retrieveUserQuotaSummary', daily], ['summaries', 'retrieveUserQuotaSummary', production],
+        ['models', 'fetchAvailableModels', daily], ['models', 'fetchAvailableModels', production]];
+      let result = null, checkedAt = null;
+      for (const [kind, op, endpoint] of sources) {
+        let body;
+        try { body = await upstream(index, `${endpoint}/v1internal:${op}`, header, {project}); }
+        catch (error) { if (kind === 'summaries' && endpoint === daily) throw error; continue; }
+        checkedAt = now();
+        const parsed = parseGoogle({summaries: [], models: [], [kind]: [body]}, checkedAt);
+        if (parsed.windows.length) { result = parsed; break; }
       }
-      if (!result.windows.length) throw new Error('no usage data');
+      if (!result) throw new Error('no usage data');
       if (!details) return {value: result, checkedAt};
       // Plan and AI credits change rarely; read them on the profile cadence.
       const profileKey = usageKey(account), previousProfile = googleProfiles.get(profileKey);

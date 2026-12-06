@@ -20,11 +20,9 @@ test('Gemini quota summary buckets become 5-hour and weekly windows; Claude/GPT 
       {bucketId: 'gemini-disabled', window: '5h', remainingFraction: 0, disabled: true},
     ]},
   ]};
-  // The daily and production endpoints can disagree; the more-used reading wins.
-  const other = {groups: [{buckets: [{bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.6, resetTime: later(2)}]}]};
-  const result = parseGoogle({summaries: [summary, other], models: []}, at);
+  const result = parseGoogle({summaries: [summary], models: []}, at);
   assert.deepEqual(result.windows.map(w => [w.label, Math.round(w.remaining), w.resetsAt, w.durationSeconds]),
-    [['5h', 60, later(2), 18000], ['1w', 50, later(100), 604800]]);
+    [['5h', 75, later(2), 18000], ['1w', 50, later(100), 604800]]);
   assert.equal(result.plan, null);
   assert.equal(result.credits, null);
 });
@@ -152,4 +150,44 @@ test('every Google account in the hub gets its own Gemini limits, plan, and rout
   assert.deepEqual(Object.keys(routing).sort(), accounts.map(a => a.id).sort());
   assert.deepEqual(routing['hub-antigravity-b.json'].windows.map(w => [w.label, w.remaining]), [['5h', 40], ['1w', 40]]);
   assert.ok(Object.values(routing).every(value => value.provider === 'antigravity'));
+});
+
+test('Gemini limits match Google\'s CLI: the daily pool only, production only when daily has no Gemini group', async t => {
+  const authDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-google-source-'));
+  t.after(() => fs.rmSync(authDir, {recursive: true, force: true}));
+  const id = 'hub-antigravity-a.json';
+  fs.writeFileSync(path.join(authDir, id), JSON.stringify({type: 'antigravity', email: 'g@example.com', project_id: 'proj'}));
+  const summary = (five, weekly) => ({groups: [{displayName: 'Gemini Models', buckets: [
+    {bucketId: 'gemini-5h', window: '5h', remainingFraction: five, resetTime: '2026-11-24T01:00:00Z'},
+    {bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: weekly, resetTime: '2026-11-30T20:00:00Z'}]}]});
+  let daily, calls;
+  const management = async (endpoint, input) => {
+    if (endpoint === 'auth-files') return {files: [{id, type: 'antigravity', auth_index: '0'}]};
+    const host = new URL(input.url).host, op = input.url.split(':').pop();
+    calls.push(`${host.split('.')[0]} ${op}`);
+    if (op === 'loadCodeAssist') return {status_code: 200, body: '{}'};
+    if (host.startsWith('daily-')) return daily;
+    // Production keeps its own, differently used pool.
+    return {status_code: 200, body: JSON.stringify(op === 'retrieveUserQuotaSummary' ? summary(0.94, 0.31) : {})};
+  };
+  let clock = Date.parse('2026-11-23T20:00:00Z');
+  const users = [{name: 'jordan', email: 'jordan@example.com', enabled: true, editable: true, accounts: [id]}];
+  const usage = createUsage({authDir, management, now: () => clock,
+    admin: {snapshot: async () => ({users, accounts: [{id, provider: 'antigravity', email: 'g@example.com'}]})}});
+  const read = async () => { calls = []; clock += 120000;
+    const account = (await usage.getForUser({name: 'jordan', email: 'jordan@example.com'}, {refresh: true})).accounts[0];
+    return [account.windows.map(w => [w.label, w.remaining]), account.stale]; };
+
+  // Daily answers: its numbers are shown as-is, never mixed with production's lower weekly figure.
+  daily = {status_code: 200, body: JSON.stringify(summary(0.41, 0.85))};
+  assert.deepEqual(await read(), [[['5h', 41], ['1w', 85]], false]);
+  assert.ok(calls.every(call => call.startsWith('daily-')), calls.join());
+  // Daily fails: keep the last daily reading (stale) rather than switch pools.
+  daily = {status_code: 500, body: ''};
+  assert.deepEqual(await read(), [[['5h', 41], ['1w', 85]], true]);
+  assert.ok(!calls.some(call => call.startsWith('cloudcode-pa')), calls.join());
+  // Daily answers without a Gemini group: production's summary is used.
+  daily = {status_code: 200, body: JSON.stringify({groups: [{buckets: [{bucketId: '3p-5h', window: '5h', remainingFraction: 1}]}]})};
+  clock += 120000;
+  assert.deepEqual(await read(), [[['5h', 94], ['1w', 31]], false]);
 });
