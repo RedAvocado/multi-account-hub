@@ -295,7 +295,7 @@ function createWorkerHubAdapter({
   async function providerComplete(adminKey, callbackUrl) {
     if (!providerConnect) throw new WorkerError(503, 'Provider sign-in is not available.');
     const actor = resolveAdminActor(adminKey);
-    return providerConnect.submit(actor, callbackUrl);
+    return providerConnect.submit(actor, {callback: callbackUrl});
   }
 
   async function providerStatus(adminKey) {

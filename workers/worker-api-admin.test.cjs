@@ -4,7 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const {createWorkerApi} = require('./worker-api.cjs');
+const {createWorkerHubAdapter} = require('./worker-hub-adapter.cjs');
 const {WorkerError} = require('./worker-service.cjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 function startServer(api) {
   return new Promise(resolve => {
@@ -116,5 +120,34 @@ test('worker-api headless hub endpoints enforce auth, query allowlist, and deleg
     assert.equal((await call('POST', '/workers/v1/providers/cancel', {key: adminKey})).status, 200);
   } finally {
     await new Promise(r => server.close(r));
+  }
+});
+
+test('worker-hub-adapter passes {callback} object to providerConnect.submit', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-adp-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'gateway-users.json'), JSON.stringify({
+      users: [{name: 'nate', email: 'nate@dittodub.com', role: 'admin', owner: true, enabled: false}],
+    }));
+    let seenActor = null;
+    let seenInput = null;
+    const adapter = createWorkerHubAdapter({
+      directory: dir,
+      workers: {listWorkers: () => [], poolReady: () => true},
+      providerConnect: {
+        submit: async (actor, input) => {
+          seenActor = actor;
+          seenInput = input;
+          return {status: 'exchanging'};
+        },
+      },
+    });
+    const url = 'http://localhost:35153/oauth-callback?state=abc&code=xyz';
+    const res = await adapter.providerComplete({id: 'wadm_1'}, url);
+    assert.deepEqual(res, {status: 'exchanging'});
+    assert.equal(seenActor.headlessAdmin, true);
+    assert.deepEqual(seenInput, {callback: url});
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
   }
 });
