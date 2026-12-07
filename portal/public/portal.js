@@ -56,70 +56,263 @@ function pauseControls(account, statusNode) {
   return box;
 }
 let setupExpiry, setupPrompts;
-document.querySelector('#setup').addEventListener('click', async event => {
-  const button = event.currentTarget;
-  button.disabled = true;
+const setupButton = document.querySelector('#setup'), copyAllButton = document.querySelector('#copy-all');
+async function createSetupPrompt() {
+  if (setupButton.disabled) return false;
+  setupButton.disabled = true;
+  if (copyAllButton) copyAllButton.disabled = true;
   document.querySelector('#error').textContent = '';
   try {
     const result = await post('/portal/setup-code');
     document.querySelector('#code').textContent = result.code;
-    setupPrompts = {standard: `Please connect this computer to our Multi-Account Hub for T3 Code.
-
-My private one-time setup code is: ${result.code}
-It expires in two hours and can be used once. Keep the code and resulting credentials private; do not print or share them.
-
-Keep T3 Code running and ensure Node.js 22 or later is available. Ensure Codex and Claude are installed through T3 Code or their normal installers. Download ${location.origin}/setup-provider-hub.sh to a private temporary directory and run it with the setup code supplied on standard input. The script registers HUB Codex and HUB Claude, plus HUB Gemini when the hub offers Gemini models to this connection, syncs their coding models from the hub's current model catalog, and configures per-account usage automatically. HUB Gemini runs Google's Antigravity CLI through T3's Antigravity driver (setup installs it through T3 when needed), uses the hub as its Gemini API endpoint, and lists only the Gemini models the hub can serve. Gemini account limits appear in T3's usage view like Codex and Claude limits. Verify every enabled HUB provider is ready and its models appear in T3 Code; report any missing CLI or authentication problem. It links HUB Codex config.toml, skills, plugins, and AGENTS.md to ~/.codex on this computer, and HUB Claude skills to ~/.claude/skills, so common configuration, MCP registrations, plugins, instructions, and future additions stay shared. Keep HUB authentication and runtime state separate. Explicit non-secret T3 startup overrides keep Codex routed through HUB while preserving PERSONAL defaults. If this computer is already connected, it migrates and repairs environment sharing, syncs models, and updates usage without consuming the setup code or replacing credentials. Preserve existing credentials, custom models, model preferences, and custom files. If migration reports custom HUB settings or conflicting links, preserve and resolve them explicitly before rerunning; never silently hide them. If setup fails, report the error; rerunning the same script can finish skills, model, and usage setup without a new code once credentials are saved. After setup, use a fresh provider process/conversation to load changes. A provider catalog refresh does not guarantee an existing cached process reloads its environment; do not restart T3 or active conversations automatically. Rerun setup when new hub models become available.`,
-      install: t3SetupGuide(location.origin, result.code)};
+    // One prompt does everything: install T3 Code if it is missing, connect
+    // the HUB providers, install Mac Control Lanes through a subagent, then
+    // walk the person through the macOS permissions.
+    const lanes = recommendedServers.find(server => server.id === 'mac-control-lanes');
+    setupPrompts = {standard: t3SetupGuide(location.origin, result.code, lanes ? mcpSetupPrompt(lanes, location.origin) : '')};
     document.querySelector('#setup-prompt').textContent = setupPrompts.standard;
     document.querySelector('#result').hidden = false;
     document.querySelector('#copy-prompt').disabled = false;
-    document.querySelector('#copy-install-prompt').disabled = false;
     document.querySelector('#copy-status').textContent = '';
-    button.textContent = 'Create a new prompt';
-    button.className = 'secondary';
+    setupButton.textContent = 'Create a new prompt';
+    setupButton.className = 'secondary';
     clearTimeout(setupExpiry);
     setupExpiry = setTimeout(() => {
       setupPrompts = undefined;
       document.querySelector('#copy-prompt').disabled = true;
-      document.querySelector('#copy-install-prompt').disabled = true;
       document.querySelector('#copy-status').textContent = 'This prompt has expired. Create a new prompt to connect a computer.';
       document.querySelector('#setup-prompt').textContent = '';
       document.querySelector('#code').textContent = '';
     }, result.expiresInSeconds * 1000);
-  } catch (error) { document.querySelector('#error').textContent = error.message; }
-  finally { button.disabled = false; }
-});
+    return true;
+  } catch (error) { document.querySelector('#error').textContent = error.message; return false; }
+  finally { setupButton.disabled = false; if (copyAllButton) copyAllButton.disabled = false; }
+}
+setupButton.addEventListener('click', createSetupPrompt);
 async function copySetupPrompt(kind, copied) {
   if (!setupPrompts) return;
+  const current = setupPrompts;
+  // The setup prompt already installs Mac Control Lanes, so the bundle adds only the other tools.
+  const text = kind === 'all' ? [current.standard, ...recommendedServers.filter(server => server.id !== 'mac-control-lanes')
+    .map(server => mcpSetupPrompt(server, location.origin))].join('\n\n─────\n\n') : current[kind];
   const prompt = document.querySelector('#setup-prompt');
   const status = document.querySelector('#copy-status');
   try {
-    await navigator.clipboard.writeText(setupPrompts[kind]);
-    status.textContent = copied;
+    await navigator.clipboard.writeText(text);
+    if (setupPrompts === current) status.textContent = copied;
   } catch (_) {
+    if (setupPrompts !== current) return;
     // Show the requested prompt so it can be selected by hand.
-    prompt.textContent = setupPrompts[kind];
+    prompt.textContent = text;
     status.textContent = 'Could not copy automatically. Select and copy the prompt below.';
     prompt.focus();
   }
 }
-document.querySelector('#copy-prompt').addEventListener('click', () =>
-  copySetupPrompt('standard', 'Copied. Paste the prompt into your coding assistant.'));
-document.querySelector('#copy-install-prompt').addEventListener('click', () =>
-  copySetupPrompt('install', 'Copied with T3 Code installation instructions. Paste it into the coding assistant on the new computer.'));
-document.querySelector('#logout').addEventListener('click', async event => {
-  event.currentTarget.disabled = true;
-  try { await post('/portal/logout'); location.assign('/'); }
-  catch (error) { document.querySelector('#error').textContent = error.message; event.currentTarget.disabled = false; }
+copyAllButton?.addEventListener('click', async () => {
+  if (!setupPrompts && !await createSetupPrompt()) return;
+  await copySetupPrompt('all', 'Copied the hub setup and all recommended tools. Paste the private prompt into your coding assistant.');
 });
+document.querySelector('#copy-prompt').addEventListener('click', () =>
+  copySetupPrompt('standard', 'Copied. Paste it into Codex or Claude Code on the computer you want to set up. It installs T3 Code first if needed.'));
+document.querySelector('#logout').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await post('/portal/logout'); location.assign('/'); }
+  catch (error) { (document.querySelector('#session-error') || document.querySelector('#error')).textContent = error.message; button.disabled = false; }
+});
+
+const hubNav = document.querySelector('.hub-nav');
+if (hubNav) {
+  const views = [...document.querySelectorAll('[data-hub-view]')];
+  const links = [...hubNav.querySelectorAll('a')];
+  function showView(moveFocus) {
+    const key = location.hash.slice(1);
+    const active = views.find(view => view.dataset.hubView === key) || document.getElementById(key)?.closest('[data-hub-view]') || views[0];
+    for (const view of views) view.hidden = view !== active;
+    for (const link of links) {
+      if (link.hash === `#${active.dataset.hubView}`) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    document.title = `${links.find(link => link.hasAttribute('aria-current')).textContent} · Multi-Account Hub`;
+    if (moveFocus) active.focus({preventScroll: true});
+    window.scrollTo(0, 0);
+  }
+  hubNav.addEventListener('click', event => {
+    const link = event.target.closest('a');
+    if (!link || !link.hash || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (location.hash !== link.hash) history.pushState(null, '', link.hash);
+    showView(true);
+  });
+  window.addEventListener('hashchange', () => showView(true));
+  showView(false);
+  // Fragment navigation on load targets the legacy #setup button, not the page.
+  window.addEventListener('pageshow', () => {
+    if (links.some(link => link.hash === location.hash)) requestAnimationFrame(() => showView(true));
+  });
+}
+
+const recommendedServers = [
+  {name: 'Mac Control Lanes', id: 'mac-control-lanes', category: 'Computer use', platform: 'macOS only',
+    icon: 'M3 4h18v13H3z M8 21h8 M12 17v4 M7 9l2 2-2 2 M12 13h3',
+    description: 'Control the Mac desktop and your signed-in Chrome profiles from either assistant, with separate lanes that coordinate access.',
+    prompt: origin => `Install Mac Control Lanes for both Codex and Claude Code, including my personal and HUB providers. On a non-Mac, skip this tool and continue any other requested setup. Require macOS 15+, a logged-in graphical session, Google Chrome, Python 3.11+, and Node.js 20+ with npm on PATH. Do not change other people’s profiles or interrupt active work.
+
+Clone https://github.com/TheMakerOfWorlds/mac-control-lanes.git into a user-owned checkout (reuse a verified clean checkout of origin/main without overwriting changes). Read its README. From the repo run ./python.sh src/detect-profiles.py --dry-run. List the detected profile names and directories, including already configured profiles in ~/.config/mac-control-lanes/config.toml. Ask me which profiles are mine and which, if any, belong to other people or should be skipped. Wait for my answer before registering or pairing profiles. For exclusions run ./python.sh src/detect-profiles.py --yes --skip 'Profile N', substituting the actual directory and repeating --skip as needed. Check skip_profiles and the enabled profile tables: if a previously configured lane is now excluded, resolve that conflict with me before proceeding.
+
+Use the signed desktop app. Before installing, set desktop_engine = "native" and native_app_source = "release" in ~/.config/mac-control-lanes/config.toml, keeping every other section. The installer then downloads the signed, notarized MacControlLanes.app from the latest https://github.com/TheMakerOfWorlds/mac-control-lanes/releases release and verifies its manifest signature, checksum, notarization staple, and team identity; no Xcode or Apple Developer account is needed. Do not build or sign the app locally. If no release verifies, report it and leave the desktop lane on Peekaboo.
+
+The installer registers the MCP servers; do not hand-add servers. For an enrolled hub, from the repo run these commands in order, reviewing the read-only preview and detected client paths before installing:
+CODEX_HOME="$HOME/.dittodub-provider-hub/codex" CLAUDE_CONFIG_DIR="$HOME/.dittodub-provider-hub/claude" ./install.sh --dry-run
+CODEX_HOME="$HOME/.dittodub-provider-hub/codex" CLAUDE_CONFIG_DIR="$HOME/.dittodub-provider-hub/claude" ./install.sh
+Use the actual T3 provider paths if customized. The same run detects the default ~/.codex/config.toml and ~/.claude.json as well as the HUB config files; do not replace shared symlinks or copy auth state. Without hub enrollment, use env -u CODEX_HOME -u CLAUDE_CONFIG_DIR for each installer command and report the HUB profiles as pending; connect the computer at ${origin}/#setup rather than creating fake HUB directories.
+
+Keep auto-update on (the default). The install lives in ~/.local/share/mac-control-lanes. Its ~/Library/LaunchAgents/com.mac-control-lanes.autoupdate.plist checks origin/main at login and every six hours, tests in staging, switches the current symlink, and rolls back if verification fails.
+
+Tell me before Chrome setup takes over the screen. In System Settings I must grant Peekaboo Accessibility and Screen & System Audio Recording; the installer polls for both. I must also grant Lanes Helper Accessibility, and grant MacControlLanes Accessibility and Screen & System Audio Recording from its menu-bar icon → Setup & Permissions, then turn on Start at Login. Peekaboo stays as the fallback, so keep its permissions. I will handle the permission dialogs. If the automatic Add to Chrome click fails, have me install the Playwright Extension at https://chromewebstore.google.com/detail/mmlmfjhmonkocbjadbfplnigmagldckm in each approved profile, then run "$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id> with its configured lane ID. Never print pairing tokens or inspect another person’s browser.
+
+Run ./doctor.sh and verify its summary has no FAIL and reports OK Mac Control Lanes app ready. Confirm launchctl list | grep mac-control-lanes shows the com.mac-control-lanes.autoupdate LaunchAgent loaded. Coordinate a restart of the affected MCP clients without killing active work. In fresh Codex and Claude Code sessions, verify peekaboo and the expected chrome-<id> tools appear for the approved profiles. Report any missing permission, pairing, or provider verification rather than claiming it worked.`},
+  {name: 'DittoDub GTM', id: 'dittodub-gtm', url: 'https://gtm.dittodubhq.com/mcp', category: 'Sales workspace',
+    icon: 'M3 4h7v6H3z M14 14h7v6h-7z M6.5 10v5a2 2 0 0 0 2 2H14 M10 7h5.5a2 2 0 0 1 2 2v5',
+    description: 'Work with CRM contacts, touchpoints, and deals. Prepare LinkedIn and email outreach using your own account.',
+    install: 'Prefer the official plugin for its GTM skills and MCP connection: visit https://gtm.dittodubhq.com/gtm, sign in to CRM to download the team setup kit, and follow START-HERE.md and AGENT-SETUP.md for both clients. Verify its MCP URL is the team HTTPS endpoint, not localhost. Reuse an installed plugin or existing connection; do not add a second server alongside it. The commands below are the standalone MCP-only alternative for profiles without the plugin or an existing registration.',
+    verify: 'Use the client’s Connect or /mcp action for the actual registered server name (plugin names may be prefixed). I will complete OAuth myself in the secure browser as my own CRM user. Never ask me for a password, MFA code, API key, or token in chat. Call gtm_whoami from each client to confirm my account. Do not send messages, create drafts, or change CRM records.'},
+  {name: 'OpenAI Developer Docs', id: 'openaiDeveloperDocs', url: 'https://developers.openai.com/mcp', category: 'Developer reference',
+    icon: 'M12 6.5C9.5 4.8 6 4.4 3 5v13c3-.6 6.5-.2 9 1.5 2.5-1.7 6-2.1 9-1.5V5c-3-.6-6.5-.2-9 1.5z M12 6.5v13',
+    description: 'Look up API parameters, SDK examples, and Codex guides directly in the official OpenAI documentation.',
+    verify: 'This is a public, read-only documentation server; no API key or OAuth login is needed. Run a docs search from each client and report the title of one result.'},
+];
+
+function mcpSetupPrompt(server, origin) {
+  if (server.prompt) return server.prompt(origin);
+  const codex = `codex mcp add ${server.id} --url ${server.url}`;
+  const claude = `claude mcp add --transport http --scope user ${server.id} ${server.url}`;
+  return `Set up ${server.name} (${server.url}) for BOTH Codex and Claude Code in T3 Code, for my personal and HUB providers. Carry out the setup and verify it works.
+
+Inspect existing registrations and plugins privately in each profile before making changes. Reuse this endpoint if it is already present under another name. If a name points elsewhere, ask before changing it. Preserve unrelated settings, credentials, and symlinks; never print secrets or copy auth files or .claude.json between profiles.
+
+${server.install ? server.install + '\n\n' : ''}For standalone registration, use these commands only where missing:
+• Personal Codex: CODEX_HOME="$HOME/.codex" ${codex}
+• HUB Codex: when ~/.dittodub-provider-hub/codex/config.toml links to ~/.codex/config.toml, configure only the personal target and verify the HUB sees it. Only for a separately configured HUB file: CODEX_HOME="$HOME/.dittodub-provider-hub/codex" ${codex}
+• Personal Claude Code (default ~/.claude, without a config-dir override): env -u CLAUDE_CONFIG_DIR ${claude}
+• HUB Claude Code (separate user MCP registry): CLAUDE_CONFIG_DIR="$HOME/.dittodub-provider-hub/claude" ${claude}
+
+Use the actual CODEX_HOME and CLAUDE_CONFIG_DIR from my T3 provider settings if customized. If HUB is not enrolled, do not create empty HUB directories; finish the personal setup and point me to ${origin}/#setup to connect this computer first.
+
+Run codex mcp list and claude mcp list in the corresponding environments, then verify live tools in fresh personal and HUB sessions without restarting active work. ${server.verify} Distinguish a verified connection from configuration only; report any profile still awaiting sign-in or a fresh session.`;
+}
+
+const mcpCards = document.querySelector('#mcp-cards');
+if (mcpCards) {
+  const template = document.querySelector('#mcp-card-template');
+  for (const server of recommendedServers) {
+    const card = template.content.firstElementChild.cloneNode(true);
+    const copy = card.querySelector('.mcp-copy'), preview = card.querySelector('.mcp-preview');
+    const prompt = card.querySelector('pre'), status = card.querySelector('[role="status"]');
+    card.querySelector('h3').textContent = server.name;
+    const category = card.querySelector('.eyebrow');
+    category.textContent = server.category;
+    if (server.platform) {
+      const platform = document.createElement('span');
+      platform.className = 'mcp-platform'; platform.textContent = server.platform; category.append(platform);
+    }
+    card.querySelector('.mcp-description').textContent = server.description;
+    card.querySelector('path').setAttribute('d', server.icon);
+    prompt.textContent = mcpSetupPrompt(server, location.origin);
+    prompt.id = `mcp-prompt-${server.id}`;
+    preview.setAttribute('aria-controls', prompt.id);
+    copy.setAttribute('aria-label', `Copy prompt for ${server.name}`);
+    const showPrompt = show => {
+      prompt.hidden = !show;
+      preview.setAttribute('aria-expanded', String(show));
+      preview.textContent = show ? 'Hide prompt' : 'View prompt';
+      preview.setAttribute('aria-label', `${preview.textContent} for ${server.name}`);
+    };
+    showPrompt(false);
+    preview.addEventListener('click', () => showPrompt(prompt.hidden));
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(prompt.textContent);
+        status.textContent = 'Copied. Paste it into your coding assistant.';
+      } catch (_) {
+        showPrompt(true);
+        status.textContent = 'Select the prompt below and copy it manually.';
+        prompt.focus();
+        const range = document.createRange();
+        range.selectNodeContents(prompt);
+        const selection = window.getSelection();
+        selection.removeAllRanges(); selection.addRange(range);
+      }
+    });
+    mcpCards.append(card);
+  }
+}
+
+const activityPeriods = {week: '7 days', day: '24 hours', tenMinutes: '10 min'};
+function rankActivity(people, period) {
+  const rows = people.map(person => {
+    const window = person.windows?.[period] || {};
+    return {person, window, requests: Number.isSafeInteger(window.requests) ? Math.max(0, window.requests) : 0};
+  }).sort((left, right) => right.requests - left.requests || String(left.person.name).localeCompare(String(right.person.name)));
+  let place = 0;
+  return rows.map((row, index) => {
+    if (!index || row.requests !== rows[index - 1].requests) place = index + 1;
+    return {...row, place: rows.length > 1 && row.requests > 0 ? place : 0};
+  });
+}
+function activityBoard(root, self, element, number, bytes) {
+  let period = 'week', people = [];
+  const header = element('div', undefined, 'board-header');
+  const title = element('h3'), controls = element('div', undefined, 'board-periods');
+  controls.setAttribute('role', 'group'); controls.setAttribute('aria-label', 'Activity period');
+  const buttons = Object.entries(activityPeriods).map(([key, label]) => {
+    const button = element('button', label); button.type = 'button';
+    button.addEventListener('click', () => { period = key; draw(); });
+    controls.append(button); return [key, button];
+  });
+  const body = element('div', undefined, 'board-body');
+  const intro = element('div'); intro.append(title, element('p', 'Requests · ↑ sent · ↓ received', 'board-caption'));
+  header.append(intro, controls); root.replaceChildren(header, body);
+  function draw() {
+    for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === period));
+    const rows = rankActivity(people, period), solo = rows.length === 1;
+    title.textContent = solo ? 'Member activity' : 'Team leaderboard';
+    body.replaceChildren();
+    if (!rows.length) { body.append(element('p', 'The board is waiting for its first member.', 'board-empty')); return; }
+    if (!rows[0].requests) body.append(element('p', 'A quiet stretch. The next request gets things moving.', 'board-empty'));
+    const podium = element('div', undefined, 'board-podium'), list = element('div', undefined, 'board-list');
+    const high = Math.max(...people.map(person => person.windows?.tenMinutes?.requests || 0));
+    for (const [index, {person, window, requests, place}] of rows.entries()) {
+      const featured = !solo && index < 3 && place > 0;
+      const row = element('article', undefined, featured ? `podium-card place-${place}` : 'board-row');
+      const name = person.name || person.email || 'Member';
+      const identity = element('div', undefined, 'board-identity');
+      if (!solo) {
+        const rank = element('span', place ? String(place) : '–', place > 0 && place <= 3 ? `usage-medal usage-medal-${['gold','silver','bronze'][place - 1]}` : 'board-rank');
+        rank.setAttribute('aria-label', place ? `Place ${place} for the last ${activityPeriods[period]}` : 'Not ranked'); identity.append(rank);
+      }
+      const label = element('strong', name); label.title = person.email || name; identity.append(label);
+      if (person.email && people.some(other => other !== person && other.name === person.name)) identity.append(element('small', person.email));
+      if (person.name === self) identity.append(element('span', 'You', 'board-you'));
+      if (high >= 10 && person.windows?.tenMinutes?.requests === high) {
+        const hot = element('span', '🔥', 'board-hot'); hot.title = `On a roll: ${high} requests in 10 minutes`; hot.setAttribute('role','img'); hot.setAttribute('aria-label', hot.title); identity.append(hot);
+      }
+      const count = element('strong', number(requests), 'board-count'); count.setAttribute('aria-label', `${number(requests)} requests`);
+      const traffic = element('small', `↑ ${bytes(window.requestBytes).replace(' ', ' ')} · ↓ ${bytes(window.responseBytes).replace(' ', ' ')}`, 'board-traffic');
+      traffic.title = `${bytes(window.requestBytes)} sent · ${bytes(window.responseBytes)} received`; traffic.setAttribute('aria-label', traffic.title);
+      const bar = element('progress', undefined, 'board-bar'); bar.max = Math.max(1, rows[0].requests); bar.value = requests; bar.setAttribute('aria-hidden', 'true');
+      row.append(identity, bar, count, traffic); (featured ? podium : list).append(row);
+    }
+    if (podium.childNodes.length) body.append(podium);
+    if (list.childNodes.length) body.append(list);
+  }
+  return next => { people = Array.isArray(next) ? next : []; draw(); };
+}
 
 const usageList = document.querySelector('#usage-list');
 const refreshUsage = document.querySelector('#usage-refresh');
 const peopleUsage = document.querySelector('#people-usage');
 if (usageList && refreshUsage) {
-  // Update the live page copy too, without requiring a portal restart.
-  const usageDescription = document.querySelector('#usage .lead');
-  if (usageDescription) usageDescription.textContent = 'Account limits, plan renewals, and member activity refresh every 30 seconds.';
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -148,71 +341,17 @@ if (usageList && refreshUsage) {
     while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++; }
     return `${amount >= 10 || index === 0 ? amount.toFixed(0) : amount.toFixed(1)} ${units[index]}`;
   };
-  const windowRequests = (item, label) => {
-    const requests = item?.windows?.[label]?.requests;
-    return Number.isSafeInteger(requests) ? requests : 0;
-  };
-  const medalNames = ['gold', 'silver', 'bronze'];
-  const placeNames = ['1st', '2nd', '3rd'];
-  // Ties share a place, so two members tied for first both get gold.
-  const weeklyPlace = (person, people) => {
-    const requests = windowRequests(person, 'week');
-    if (people.length < 2 || requests <= 0) return 0;
-    return 1 + people.filter(other => windowRequests(other, 'week') > requests).length;
-  };
-  const activityWindow = (item, label, place = 0) => {
-    const window = item?.windows?.[label] || {};
-    const requests = windowRequests(item, label);
-    const sent = bytes(Number.isSafeInteger(window.requestBytes) ? window.requestBytes : 0);
-    const received = bytes(Number.isSafeInteger(window.responseBytes) ? window.responseBytes : 0);
-    const line = element('div', undefined, 'person-usage-window');
-    line.append(element('span', label === 'tenMinutes' ? '10 min' : label === 'day' ? '24 hours' : '1 week', 'usage-period'));
-    const count = element('strong', `${number(requests)} ${requests === 1 ? 'request' : 'requests'}`, 'person-usage-requests');
-    if (place >= 1 && place <= 3) {
-      const medal = element('span', String(place), `usage-medal usage-medal-${medalNames[place - 1]}`);
-      medal.setAttribute('role', 'img');
-      medal.setAttribute('aria-label', `${placeNames[place - 1]} this week`);
-      medal.title = `${placeNames[place - 1]} this week`;
-      count.prepend(medal);
-    }
-    line.append(count);
-    line.append(element('span', `${sent} sent · ${received} received`, 'person-usage-bytes'));
-    return line;
-  };
-  function renderPeople(people) {
-    if (!peopleUsage) return;
-    peopleUsage.replaceChildren();
-    if (!Array.isArray(people) || !people.length) return;
-    const heading = element('div', undefined, 'people-usage-heading');
-    heading.append(element('h3', people.length === 1 ? 'Your activity' : 'Member activity'));
-    heading.append(element('p', 'Model requests through the hub. History is retained for 90 days.', 'note'));
-    peopleUsage.append(heading);
-    const list = element('div', undefined, 'people-usage-list');
-    for (const person of people) {
-      const card = element('article', undefined, 'person-usage-card');
-      const identity = element('div', undefined, 'person-usage-identity');
-      identity.append(element('strong', person.name || person.email || 'Member'));
-      if (person.email && person.email !== person.name) identity.append(element('span', person.email, 'usage-email'));
-      card.append(identity);
-      const windows = element('div', undefined, 'person-usage-windows');
-      for (const label of ['tenMinutes', 'day', 'week']) {
-        windows.append(activityWindow(person, label, label === 'week' ? weeklyPlace(person, people) : 0));
-      }
-      card.append(windows);
-      list.append(card);
-    }
-    peopleUsage.append(list);
-  }
+  const renderPeople = peopleUsage ? activityBoard(peopleUsage, document.querySelector('meta[name="hub-user"]')?.content, element, number, bytes) : () => {};
   const grantNames = {promotional_credit: 'promotional'};
   // Credits keep an account usable after its plan quota; the hub spends them
   // only once every plan in the provider section is used up.
-  function creditsBlock(account) {
+  function creditsBlock(account, shared) {
     const credits = account.credits;
     if (!credits) return null;
     const hasBalance = credits.unlimited || (typeof credits.balance === 'number' && credits.balance > 0);
     if (!hasBalance && !credits.grants?.length) {
-      return account.provider === 'claude' && credits.extraUsage === false
-        ? element('p', 'No usage credits · extra usage off', 'usage-credits-empty') : null;
+      return !shared.extraOff && account.provider === 'claude' && credits.extraUsage === false
+        ? element('p', 'Extra usage off · no credits', 'usage-credits-empty') : null;
     }
     const block = element('div', undefined, 'usage-credits');
     const head = element('div', undefined, 'usage-credits-head');
@@ -223,10 +362,9 @@ if (usageList && refreshUsage) {
       : `${number(credits.balance)} left`;
     head.append(element('strong', value, 'usage-credits-balance'));
     const google = account.provider === 'antigravity';
-    head.append(element('span', credits.usable ? 'Fallback ready' : google ? 'Google AI credits · not used by the hub' : 'Unavailable',
-      `usage-credits-state${credits.usable ? '' : ' off'}`));
+    if (!shared.creditState) head.append(element('span', credits.usable ? 'Fallback ready' : google ? 'Not used by hub' : 'Unavailable', `usage-credits-state${credits.usable ? '' : ' off'}`));
     block.append(head);
-    if (google && typeof credits.minimumForUse === 'number' && credits.minimumForUse > 0) {
+    if (!shared.minimum && google && typeof credits.minimumForUse === 'number' && credits.minimumForUse > 0) {
       block.append(element('p', `Google requires at least ${number(credits.minimumForUse)} credits to use them`, 'usage-credits-grant'));
     }
     for (const grant of credits.grants || []) {
@@ -234,7 +372,7 @@ if (usageList && refreshUsage) {
       const granted = typeof grant.granted === 'number' ? ` of ${number(grant.granted)} ${kind}` : ` ${kind}`;
       const line = element('p', undefined, 'usage-credits-grant');
       line.append(element('span', `${number(grant.remaining)}${granted}`));
-      if (day(grant.expiresAt)) line.append(element('span', `Credits expire ${day(grant.expiresAt)}`, 'usage-credits-expiry'));
+      if (grant.expiresAt && day(grant.expiresAt)) line.append(element('span', `Exp. ${day(grant.expiresAt)}`, 'usage-credits-expiry'));
       block.append(line);
     }
     return block;
@@ -245,13 +383,18 @@ if (usageList && refreshUsage) {
     const total = usable.reduce((sum, account) => sum + (account.credits.balance || 0), 0);
     const expiries = usable.flatMap(account => (account.credits.grants || []).map(grant => grant.expiresAt)).filter(day).sort();
     const text = `${usable.some(account => account.credits.unlimited) ? 'Unlimited' : number(total)} credits across ${usable.length} ` +
-      `${usable.length === 1 ? 'account' : 'accounts'}${expiries.length ? ` · first expiry ${day(expiries[0])}` : ''}. ` +
-      'Used only after every plan here is used up.';
+      `${usable.length === 1 ? 'account' : 'accounts'}${expiries.length ? ` · first expiry ${day(expiries[0])}` : ''}`;
     return element('p', text, 'provider-credits');
   }
   const planBase = provider => provider === 'codex' ? 'Plus' : provider === 'claude' ? 'Pro' : 'base plan';
   const multiple = value => `${Number(value.toFixed(2))}×`;
   const planSizeLabel = account => account.planSize ? `${multiple(account.planSize)} size` : 'Size unknown';
+  function quotaMeter(remaining, label) {
+    const tone = remaining <= 10 ? 'low' : remaining <= 30 ? 'medium' : 'good';
+    const meter = element('progress', undefined, `usage-bar ${tone}`);
+    meter.max = 100; meter.value = remaining; meter.setAttribute('aria-label', label);
+    return [meter, element('strong', `${remaining}%`, `usage-percent ${tone}`)];
+  }
   // A large plan at 50% has more quota left than a small one at 50%, so the
   // overall figure weights each account's remaining percentage by plan size.
   function overallSummary(accounts) {
@@ -262,7 +405,7 @@ if (usageList && refreshUsage) {
     const head = element('div', undefined, 'provider-overall-head');
     const totalSize = withWindows.reduce((sum, account) => sum + (account.planSize || 1), 0);
     const unknown = withWindows.filter(account => !account.planSize).length;
-    head.append(element('span', 'Overall left · weighted by plan size', 'usage-period'));
+    head.append(element('span', 'Quota remaining', 'usage-period'));
     head.append(element('span', `${multiple(totalSize)} ${planBase(accounts[0].provider)} total` +
       (unknown ? ` · ${unknown} unknown counted as 1×` : ''), 'provider-overall-total'));
     block.append(head);
@@ -273,25 +416,34 @@ if (usageList && refreshUsage) {
       const remaining = Math.round(left / weight * 10) / 10;
       const row = element('div', undefined, 'usage-row');
       row.append(element('span', label, 'usage-period'));
-      const bar = element('div', undefined, 'usage-bar');
-      const fill = element('span', undefined, remaining <= 10 ? 'low' : remaining <= 30 ? 'medium' : 'good');
-      fill.style.width = `${remaining}%`;
-      bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-label', `Overall ${label} remaining`);
-      bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100');
-      bar.setAttribute('aria-valuenow', String(remaining));
-      bar.append(fill);
-      row.append(bar, element('strong', `${remaining}%`, `usage-percent ${fill.className}`));
+      row.append(...quotaMeter(remaining, `Overall ${label} remaining`));
       row.append(element('span', `≈${multiple(left / 100)} ${planBase(accounts[0].provider)} left` +
         (reporting.length < withWindows.length ? ` · ${reporting.length} of ${withWindows.length} accounts` : ''), 'usage-reset'));
       block.append(row);
     }
     return block;
   }
-  function accountCard(account) {
+  const basisNames = {'1w': 'Weekly', '1mo': 'Monthly', '5h': '5-hour'};
+  function providerFacts(accounts) {
+    const first = accounts[0];
+    const resetTimes = new Map();
+    for (const item of first?.windows || []) {
+      const time = item.resetsAt && date(item.resetsAt);
+      if (time && accounts.every(account => account.windows.some(other => other.label === item.label && other.resetsAt && date(other.resetsAt) === time))) resetTimes.set(item.label, time);
+    }
+    const latest = accounts.map(account => Date.parse(account.checkedAt)).filter(Number.isFinite).sort((a,b) => b-a)[0];
+    const creditAccounts = accounts.filter(account => account.credits && (account.credits.balance > 0 || account.credits.unlimited || account.credits.grants?.length));
+    return {resetTimes, latest, basis:first?.burnRates?.basis && accounts.every(account => account.burnRates?.basis === first.burnRates.basis) ? first.burnRates.basis : null,
+      extraOff: first?.provider === 'claude' && accounts.every(account => account.credits?.extraUsage === false && !account.credits.balance && !account.credits.unlimited && !account.credits.grants?.length),
+      creditState: creditAccounts.length ? creditAccounts.every(a => a.credits.usable) ? 'Credit fallback ready' : first.provider === 'antigravity' && creditAccounts.every(a => !a.credits.usable) ? 'Google AI credits not used by the hub' : null : null,
+      minimum: first?.provider === 'antigravity' && first.credits?.minimumForUse > 0 && accounts.every(a => a.credits?.minimumForUse === first.credits.minimumForUse) ? first.credits.minimumForUse : null};
+  }
+  function accountCard(account, accounts, shared) {
     const card = element('article', undefined, 'usage-card');
     const identity = element('div', undefined, 'usage-identity');
-    identity.append(element('h4', account.displayName || account.email));
-    if (account.displayName) identity.append(element('p', account.email, 'usage-email'));
+    const accountTitle = element('h4', account.displayName || account.email); accountTitle.title = account.email;
+    identity.append(accountTitle);
+    if (account.displayName && account.email !== account.displayName && accounts.some(other => other !== account && other.displayName === account.displayName)) identity.append(element('p', account.email, 'usage-email'));
     const details = element('div', undefined, 'usage-details');
     if (account.plan) details.append(element('span', account.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
     if (account.pausedUntil) details.append(element('span', `Paused until ${pauseTime(account.pausedUntil)}`, 'plan-pill'));
@@ -303,7 +455,7 @@ if (usageList && refreshUsage) {
     // Keep the billing date next to the plan so it remains visible even when
     // an account has no quota windows to render below it.
     const renewalDate = account.renewsAt && date(account.renewsAt);
-    const renewal = element('span', renewalDate ? `Renews ${renewalDate}` : 'Renewal date unavailable',
+    const renewal = element('span', renewalDate ? `↻ ${renewalDate}` : '↻ —',
       `plan-renewal${renewalDate ? '' : ' unavailable'}`);
     renewal.title = renewalDate ? 'Plan renewal date' : 'This provider did not return a renewal date';
     renewal.setAttribute('aria-label', renewalDate ? `Plan renews ${renewalDate}` : 'Plan renewal date unavailable');
@@ -316,15 +468,8 @@ if (usageList && refreshUsage) {
     for (const item of account.windows) {
       const row = element('div', undefined, 'usage-row');
       row.append(element('span', item.label, 'usage-period'));
-      const bar = element('div', undefined, 'usage-bar');
-      const fill = element('span', undefined, item.remaining <= 10 ? 'low' : item.remaining <= 30 ? 'medium' : 'good');
-      fill.style.width = `${item.remaining}%`;
-      bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-label', `${item.label} remaining`);
-      bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100');
-      bar.setAttribute('aria-valuenow', String(item.remaining));
-      bar.append(fill);
-      row.append(bar, element('strong', `${item.remaining}%`, `usage-percent ${fill.className}`));
-      if (item.resetsAt && date(item.resetsAt)) row.append(element('span', `Resets ${date(item.resetsAt)}`, 'usage-reset'));
+      row.append(...quotaMeter(item.remaining, `${item.label} remaining`));
+      if (!shared.resetTimes.has(item.label) && item.resetsAt && date(item.resetsAt)) row.append(element('span', `Resets ${date(item.resetsAt)}`, 'usage-reset'));
       metrics.append(row);
     }
     if (!account.windows.length) metrics.append(element('p', account.usageReported === false
@@ -333,16 +478,14 @@ if (usageList && refreshUsage) {
     if (account.bankedResets !== null) meta.append(element('span', `${account.bankedResets} banked ${account.bankedResets === 1 ? 'reset' : 'resets'}`));
     for (const expiry of account.resetExpirations) if (date(expiry)) meta.append(element('span', `Reset expires ${date(expiry)}`));
     if (meta.childNodes.length) metrics.append(meta);
-    const credits = creditsBlock(account);
+    const credits = creditsBlock(account, shared);
     if (credits) metrics.append(credits);
-    if (account.checkedAt && date(account.checkedAt)) {
-      metrics.append(element('p', `${account.stale ? 'Update unavailable · Last checked' : 'Checked'} ${date(account.checkedAt)}`, 'usage-checked'));
-    }
+    if (account.stale || (account.checkedAt && shared.latest && date(account.checkedAt) !== date(shared.latest))) metrics.append(element('p',
+      `${account.stale ? 'Stale' : 'Last checked'}${account.checkedAt ? ' · ' + date(account.checkedAt) : ''}`, 'usage-checked'));
     card.append(metrics);
     const rates = element('div', undefined, 'usage-burn');
     const burn = account.burnRates;
-    const basisNames = {'1w': 'Weekly', '1mo': 'Monthly', '5h': '5-hour'};
-    rates.append(element('p', `${basisNames[burn?.basis] || 'Quota'} burn`, 'usage-burn-heading'));
+    if (!shared.basis && burn?.basis) rates.append(element('p', `${basisNames[burn.basis] || burn.basis} burn`, 'usage-burn-heading'));
     const values = element('div', undefined, 'usage-burn-values');
     const duration = seconds => seconds >= 3600 ? `${(seconds / 3600).toFixed(1)}h` : `${Math.floor(seconds / 60)}m`;
     for (const [key, label, average] of [['tenMinutes', '10 min', '30m average'], ['hour', 'Hour', '1h average'], ['day', 'Day', '24h average']]) {
@@ -350,12 +493,12 @@ if (usageList && refreshUsage) {
       const value = entry?.percent;
       const available = !burn?.stale && typeof value === 'number' && Number.isFinite(value) && value >= 0;
       const column = element('div', undefined, 'usage-burn-column');
-      column.append(element('span', label, 'usage-burn-label'));
       column.append(element('strong', available ? `${value > 0 ? '−' : ''}${value.toFixed(value > 0 && value < 1 ? 2 : 1)}%` : '—', 'usage-burn-value'));
       const partial = entry && entry.observedSeconds < entry.windowSeconds * 0.95;
-      column.append(element('span', available && partial ? `${duration(entry.observedSeconds)} observed` : average, 'usage-burn-average'));
-      column.title = available ? `${basisNames[burn.basis]} quota percentage points burned per ${label.toLowerCase()}; ${duration(entry.observedSeconds)} observed in the last ${duration(entry.windowSeconds)}. Refills and gaps are excluded.` :
+      if (available && partial) column.append(element('span', `${duration(entry.observedSeconds)} observed`, 'usage-burn-average'));
+      column.title = available ? `${basisNames[burn.basis] || 'Quota'} burn per ${label.toLowerCase()} (${average}); ${duration(entry.observedSeconds)} observed in the last ${duration(entry.windowSeconds)}. Refills and gaps are excluded.` :
         burn?.stale ? 'Waiting for a fresh usage observation.' : 'Collecting usage history; rates appear after five minutes of observations.';
+      column.setAttribute('aria-label', `${label}: ${column.textContent}. ${column.title}`);
       values.append(column);
     }
     rates.append(values);
@@ -380,13 +523,24 @@ if (usageList && refreshUsage) {
         const section = element('section', undefined, 'provider-usage');
         const heading = element('div', undefined, 'provider-heading');
         heading.append(element('h3', name), element('span', String(accounts.length), 'provider-count'));
+        const shared = providerFacts(accounts);
+        if (shared.latest) heading.append(element('span', `Updated ${date(shared.latest)}`, 'provider-updated'));
         section.append(heading);
         const overall = overallSummary(accounts);
         if (overall) section.append(overall);
         const summary = creditSummary(accounts);
         if (summary) section.append(summary);
         if (!accounts.length) section.append(element('p', `No ${name} accounts available yet.`, 'provider-empty'));
-        else for (const account of accounts) section.append(accountCard(account));
+        else {
+          const notes = [...shared.resetTimes].map(([label, time]) => `${label} resets ${time}`);
+          if (shared.extraOff) notes.push('Extra usage off · no credits');
+          if (shared.creditState) notes.push(shared.creditState);
+          if (shared.minimum) notes.push(`Google minimum: ${number(shared.minimum)} credits`);
+          if (notes.length) section.append(element('p', notes.join(' · '), 'provider-notes'));
+          const columns = element('div', undefined, 'account-columns');
+          columns.append(element('span', 'Account · ↻ renewal'), element('span', 'Remaining quota'), element('span', `${basisNames[shared.basis] || 'Quota'} burn · 10 min / hour / day`)); section.append(columns);
+          for (const account of accounts) section.append(accountCard(account, accounts, shared));
+        }
         usageList.append(section);
       }
     } catch (error) { usageList.replaceChildren(element('p', error.message, 'error')); }
@@ -805,9 +959,15 @@ if (adminList) {
 // instructions to install T3 Code". It carries the same one-time code as the
 // standard prompt and points every download at this hub's own origin. Kept at
 // the end of the file because it is long; the declaration is hoisted.
-function t3SetupGuide(origin, code) {
+function t3SetupGuide(origin, code, lanesBrief) {
   const fence = '```';
   return `Please set up T3 Code and the DittoDub Provider HUB on this computer from start to finish using the guide below. Carry out the work; do not return a checklist for me to perform.
+
+Do it in this order:
+1. Check whether T3 Code is installed. If it is, use it; if not, install the current stable build and open it (section 2).
+2. Connect this computer to the HUB and get HUB Codex, HUB Claude, and HUB Gemini (when the hub offers Gemini models) ready in T3 Code (sections 1 to 8).
+3. On a Mac, install Mac Control Lanes with a subagent (section 9) while you finish verifying.
+4. Once T3 Code is open, get every macOS permission granted: Full Disk Access, Accessibility, and Screen & System Audio Recording for T3 Code, then the Mac Control Lanes apps. Open each System Settings pane next to a Finder window showing the app to drag in (section 10).
 
 My private one-time HUB setup code is: ${code}
 It expires in two hours and can be used once. Keep the code and resulting credentials private: do not print, log, or share them, and keep them out of chat, screenshots, command arguments, and shell history.
@@ -819,6 +979,8 @@ Reuse existing valid HUB credentials before creating any new enrollment. Preserv
 Make every MCP server, skill, plugin, and instruction file already set up in this computer's Claude and Codex installations available to the matching HUB provider in T3 Code. Do this by making the HUB homes share the same folders natively through links, not by copying files, as described in section 6.
 
 Recover automatically from the barriers documented below. Continue after a partial installation using its saved credential. Complete T3 onboarding, verify each HUB provider setup registered with separate harmless fresh conversations, verify usage and shared paths, and leave T3 ready to use.
+
+Keep HUB authentication and runtime state separate from the personal providers. The HUB installer's explicit non-secret T3 startup overrides route HUB Codex through the hub while the PERSONAL providers stay the defaults; keep it that way. If migration reports custom HUB settings or conflicting links, preserve and resolve them explicitly before rerunning; never silently hide them. Rerunning the HUB installer later is safe once credentials are saved: it finishes skills, model, and usage setup without a new code, and it picks up new hub models when they become available.
 
 Use normal shell tools and local APIs for installation. You may use computer or browser controls for the HUB portal and T3 interface, including in a workspace that otherwise prefers realm connections. Follow applicable tool permission requirements. Do not bypass MFA, operating-system approval, ownership restrictions, or access controls. If a required authorization is genuinely unavailable, finish all independent work and report the single exact remaining requirement.
 
@@ -858,6 +1020,10 @@ Setup is complete only when all of these are true:
 - Per-account usage is visible in T3 for accounts that expose it.
 - Shared configuration paths resolve correctly and existing personal files are preserved.
 - Every MCP server, skill, and plugin from this computer's Claude and Codex installations is available to the matching HUB provider through shared folders.
+
+On a Mac, also:
+- Mac Control Lanes is installed for both Codex and Claude Code, including the HUB providers, and its doctor reports no FAIL (section 9).
+- T3 Code has Full Disk Access, Accessibility, and Screen & System Audio Recording, and Mac Control Lanes has the permissions it needs, or the person has been told exactly which ones remain (section 10).
 
 Provider discovery, a successful download, a saved key, or an installer exit message alone does not meet these criteria.
 
@@ -1019,7 +1185,7 @@ If the included code has expired or the redemption result is uncertain, check fi
 
 Use the existing authorized browser session at ${origin}/. Verify the displayed account belongs to the requesting user. If ordinary sign-in can be completed with their available authorized session, complete it. Then:
 1. Confirm the website shows accounts the user is allowed to use.
-2. Under "Connect a computer," choose "Create setup prompt" or "Create a new prompt."
+2. Open "Recommended setup." Under "Set up everything," choose "Create setup prompt" or "Create a new prompt."
 3. Read the private one-time code into a transient runtime variable. Do not emit the prompt, DOM, screenshot, clipboard value, or code into chat or logs. Suppress or redact tool observations that would expose it.
 4. Supply it to the installer exactly as described above.
 5. Clear the transient code variable and any task-created secret clipboard content. Reload the HUB portal after the code is consumed so the secret prompt is no longer displayed.
@@ -1317,6 +1483,36 @@ Compare the personal-file hashes and existing skill entries recorded before setu
 Verify HUB credential files are private to their owner. Remove only task-created temporary compatibility links, unused temporary secret material, and task-issued local sessions. Keep installed software, working HUB configuration, and any required recovery backups. Finish any computer-control session according to the active runtime's lifecycle instructions.
 
 Leave T3 open with the working HUB providers available. Report which real checks passed and show a secret-free verification image when the computer-use tool requires one.
+
+## 9. Install Mac Control Lanes with a subagent (macOS only)
+
+Skip this section on Windows or Linux. Start it once the HUB providers are registered (section 5) and shared paths are linked (section 6), because its installer registers servers in the HUB homes too.
+
+Hand the brief below to a subagent (Claude Code's Agent tool, a Codex subagent, or a separate T3 thread) so it runs while you finish verifying. Give it only this brief: never pass the HUB setup code, device key, or any other credential to it. A subagent cannot talk to the person directly, so have it stop and return the detected Chrome profiles; ask the person which profiles are theirs, then send the answer back to the subagent. Relay anything else it needs from the person the same way, and leave the macOS permission prompts to section 10 so they are handled once, together. Check its final report yourself rather than repeating its work.
+
+----- Subagent brief: Mac Control Lanes -----
+${lanesBrief || 'Install Mac Control Lanes from https://github.com/TheMakerOfWorlds/mac-control-lanes for both Codex and Claude Code, following its README.'}
+----- End of subagent brief -----
+
+## 10. Get the macOS permissions granted (macOS only)
+
+When T3 Code is open, get the permissions granted that let the assistants work well, instead of leaving them to surprise prompts later. Only the person can grant these, so make each one a single drag:
+
+1. Tell the person before windows start appearing, and do one permission at a time.
+2. Find the full path of the installed app (for example /Applications/T3 Code.app or ~/Applications/T3 Code.app; check rather than guess).
+3. Open the matching System Settings pane:
+   - Full Disk Access: open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+   - Accessibility: open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+   - Screen & System Audio Recording: open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+4. Reveal the app in Finder with open -R "<full app path>", then place the Finder window and System Settings side by side on the same screen (for example by setting each window's bounds with osascript), so the app sits right next to the list.
+5. Tell the person exactly what to do, for example: "Drag T3 Code from the Finder window into the Full Disk Access list, then turn its switch on." If dragging does not add it, they can click + and choose the same app. macOS may ask for their password or Touch ID; they handle that.
+6. Wait for them, then verify instead of assuming. For Full Disk Access, a fresh T3 process can list a protected folder such as ~/Library/Safari. A running app usually picks up new permissions only after it is reopened: never quit T3 Code or interrupt conversations yourself; tell the person when to reopen it, and verify afterwards.
+
+Grant these:
+- T3 Code, first: Full Disk Access, so the assistants can work in Desktop, Documents, Downloads, and other protected folders without repeated prompts; Accessibility, so they can operate other apps; and Screen & System Audio Recording, so they can see the screen. Reveal T3 Code in Finder beside each of these three panes in turn.
+- Where section 9 installed Mac Control Lanes: MacControlLanes needs Accessibility and Screen & System Audio Recording (its menu-bar icon → Setup & Permissions opens these too; turn on Start at Login there); Lanes Helper needs Accessibility; Peekaboo needs Accessibility and Screen & System Audio Recording and stays as the fallback. Use the actual app paths the installer reports.
+
+Never edit the TCC database, use tccutil to grant access, or otherwise bypass macOS privacy controls. If the person declines a permission, say which features it limits and continue.
 
 ## Recovery reference: continue until the actual problem is resolved
 

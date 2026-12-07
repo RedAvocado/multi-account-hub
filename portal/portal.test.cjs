@@ -96,8 +96,23 @@ test('Google identity, browser session and one-time setup are bound to each auth
     flow = await start();
     assert.equal((await finish(flow, 'casey@example.org', {hd: 'another-managed-domain.example'})).status, 303);
     const jordan = await signedIn('jordan@example.org');
-    const jordanPage = (await request('GET', '/', {cookie: jordan.cookie})).text;
-    assert.match(jordanPage, /id="copy-install-prompt"[^>]*>Copy with instructions to install T3 Code</);
+    const pageResponse = await request('GET', '/', {cookie: jordan.cookie});
+    const jordanPage = pageResponse.text;
+    const nav = jordanPage.match(/<nav[^>]*aria-label="Primary"[^>]*>([\s\S]+?)<\/nav>/)[1];
+    for (const view of ['usage', 'setup', 'accounts']) {
+      assert.ok(nav.includes(`href="#${view}"`));
+      assert.ok(jordanPage.includes(`data-hub-view="${view}"`));
+    }
+    assert.doesNotMatch(jordanPage, /href="#admin"|data-hub-view="admin"/);
+    assert.doesNotMatch((await request('GET', '/')).text, /<nav|id="mcp-cards"/);
+    const policy = pageResponse.headers['content-security-policy'];
+    assert.match(policy, /script-src 'self';/);
+    assert.match(policy, /style-src 'self';/);
+    assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval/);
+    assert.doesNotMatch(jordanPage, /<style\b|\s(?:on\w+|style)\s*=|(?:src|href)=["']javascript:/i);
+    assert.deepEqual(jordanPage.match(/<script\b[\s\S]*?<\/script>/g), ['<script src="/portal.js" defer></script>']);
+    assert.match(jordanPage, /id="copy-prompt"[^>]*>Copy prompt</);
+    assert.doesNotMatch(jordanPage, /copy-install-prompt/, 'one setup prompt, which installs T3 Code when needed');
     assert.equal((await request('GET', '/portal/usage')).status, 403);
     const usageResponse = await request('GET', '/portal/usage', {cookie: jordan.cookie});
     assert.equal(usageResponse.status, 200);
@@ -119,7 +134,10 @@ test('Google identity, browser session and one-time setup are bound to each auth
     userList.find(u => u.name === 'jordan').role = 'admin'; save();
     assert.equal((await request('GET', '/portal/admin', {cookie: jordan.cookie})).status, 200);
     assert.equal((await request('GET', '/portal/admin/devices', {cookie: jordan.cookie})).status, 200);
-    assert.match((await request('GET', '/', {cookie: jordan.cookie})).text, /id="admin-devices"/);
+    const adminPage = (await request('GET', '/', {cookie: jordan.cookie})).text;
+    assert.match(adminPage, /<nav[^>]*>[^]*?<a href="#admin">Admin<\/a><\/nav>/);
+    assert.match(adminPage, /data-hub-view="admin"/);
+    assert.match(adminPage, /id="admin-devices"/);
     delete userList.find(u => u.name === 'jordan').role; save();
     assert.equal((await request('GET', '/portal/admin', {cookie: jordan.cookie})).status, 403);
     assert.equal((await setup(jordan, {origin: 'https://evil.example'})).status, 403);

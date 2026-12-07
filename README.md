@@ -334,12 +334,15 @@ own accounts in the browser instead.
 **6. Connect computers.**
 
 - **Website:** sign in, click **Create setup prompt**, and paste it into the
-  coding agent on the computer that runs T3 Code. On a computer without
-  T3 Code, use **Copy with instructions to install T3 Code** instead. It adds
-  the full macOS install, enrollment, recovery and verification guide, so the
-  agent installs T3 Code, Node.js, Codex and Claude, enrolls with the same
-  one-time code, links every existing MCP server, skill and plugin into the
-  HUB homes, and confirms both HUB providers in fresh conversations.
+  coding agent (Codex or Claude Code) on the computer to set up. The one
+  prompt carries the full macOS install, enrollment, recovery and
+  verification guide: the agent installs T3 Code if it is missing, plus
+  Node.js, Codex and Claude, enrolls with the one-time code, links every
+  existing MCP server, skill and plugin into the HUB homes, and confirms HUB
+  Codex, Claude and Gemini in fresh conversations. On a Mac it then installs
+  Mac Control Lanes through a subagent and walks the person through Full Disk
+  Access and the other permissions, opening each System Settings pane next to
+  a Finder window showing the app to drag in.
 - **Tailscale:** run `python3 hub-admin.py add-device alex "Alex's laptop"`. It
   prints a one-time key and the command to run on that computer:
 
