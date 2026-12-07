@@ -22,6 +22,10 @@ const {createClientUsage, usageEndpoint} = require('./portal/client-usage-servic
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 const {createWorkers} = require('./workers/worker-service.cjs');
 const {createWorkerApi} = require('./workers/worker-api.cjs');
+const {createWorkerPool} = require('./workers/worker-pool.cjs');
+const {createTokenTracker, createResponseUsageInspector} = require('./workers/worker-tokens.cjs');
+const {createWorkerHubAdapter} = require('./workers/worker-hub-adapter.cjs');
+const {createProviderConnect} = require('./portal/provider-connect-service.cjs');
 const {installGracefulDrain} = require('./deploy/graceful.cjs');
 
 const directory = process.env.HUB_GATEWAY_DIR || path.join(process.env.HOME, '.local/share/cliproxy-hub');
@@ -77,12 +81,49 @@ function beginInference(actorKey) {
     },
   };
 }
-const workerApi = createWorkerApi({workers});
 // Burn rates come from the monitor's private usage history (read-only here).
 const administration = createAdministration({directory, authDir});
-const clientUsage = createClientUsage({usage: createUsage({
-  admin: administration, authDir, history: createUsageHistory({directory}),
-}), pause: administration.setPause});
+const usageService = createUsage({
+  admin: administration, authDir, history: createUsageHistory({directory}), planSizes: hub.planSizes,
+});
+const clientUsage = createClientUsage({usage: usageService, pause: administration.setPause});
+const tokenTracker = createTokenTracker({directory});
+const workerPool = createWorkerPool({directory, authDir});
+let lazyProviderConnect = null;
+const getProviderConnect = () => {
+  if (!lazyProviderConnect) lazyProviderConnect = createProviderConnect({directory, admin: administration});
+  return lazyProviderConnect;
+};
+const workerHub = createWorkerHubAdapter({
+  directory,
+  hubUrl: hub.hubUrl || '',
+  workers,
+  devices,
+  admin: administration,
+  usage: usageService,
+  metrics,
+  tokens: tokenTracker,
+  pool: workerPool,
+  providerConnect: {
+    start: (...args) => getProviderConnect().start(...args),
+    submit: (...args) => getProviderConnect().submit(...args),
+    status: (...args) => getProviderConnect().status(...args),
+    cancel: (...args) => getProviderConnect().cancel(...args),
+  },
+  getActiveCounts: () => {
+    const byWorker = {};
+    for (const [id, count] of active) {
+      if (count > 0 && typeof id === 'string' && id.startsWith('wkr_')) byWorker[id] = count;
+    }
+    return {total: activeTotal, workers: activeWorkers, members: Math.max(0, activeTotal - activeWorkers), byWorker};
+  },
+});
+const workerApi = createWorkerApi({workers, hub: workerHub});
+// On headless hubs (no portal process), automatically resume accounts whose pause expired.
+const headlessResumeTimer = !hub.portal ? setInterval(() => {
+  administration.resumeExpired().catch(() => {});
+}, 15000) : null;
+if (headlessResumeTimer) headlessResumeTimer.unref();
 
 function portalEndpoint(req) {
   let url;
@@ -105,7 +146,7 @@ function forwardPortal(req, res) {
     503, 'Sign-in temporarily unavailable');
 }
 
-function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone, onReqChunk) {
+function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone, onReqChunk, onResChunk) {
   const started = Date.now();
   let requestBytes = 0, responseBytes = 0, statusCode = null, headersAt = null, firstByteAt = null, finished = false;
   const finish = () => {
@@ -132,6 +173,7 @@ function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDon
     reply.on('data', chunk => {
       if (firstByteAt === null && chunk.length > 0) firstByteAt = Date.now();
       responseBytes += chunk.length;
+      if (onResChunk) { try { onResChunk(chunk, reply.headers); } catch (_) {} }
     });
     reply.on('error', () => { finish(); res.destroy(); });
     reply.on('aborted', () => { finish(); res.destroy(); });
@@ -316,14 +358,19 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  let onDone, onReqChunk;
+  let onDone, onReqChunk, onResChunk;
   if (tracksActivity(req)) {
     const finishActivity = beginActivity(key);
     const actorKey = actorIdForKey(key);
     const urlMeta = inferRequestMeta(req.url);
     const slot = urlMeta.operation === 'count_tokens' ? null : beginInference(actorKey);
     const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model', 'stream']);
+    let resInspector = null;
     onReqChunk = inspector ? chunk => inspector.feed(chunk) : undefined;
+    onResChunk = slot ? (chunk, headers) => {
+      if (!resInspector) resInspector = createResponseUsageInspector(headers);
+      resInspector.feed(chunk);
+    } : undefined;
     onDone = stats => {
       try { finishActivity(stats); } catch (_) {}
       try {
@@ -331,6 +378,7 @@ const server = http.createServer((req, res) => {
         slot.release();
         const body = inspector ? inspector.result() : {};
         const meta = inferRequestMeta(req.url, body.model, body.stream);
+        const tokenUsage = resInspector ? resInspector.result() : null;
         metrics.record({
           provider: meta.provider,
           model: meta.model,
@@ -345,11 +393,19 @@ const server = http.createServer((req, res) => {
           actorKey,
           source: key.kind === 'worker' ? 'worker' : 'member',
         });
+        tokenTracker.record({
+          workerId: key.kind === 'worker' ? key.worker?.id : null,
+          model: meta.model,
+          statusCode: stats.statusCode || 0,
+          requestBytes: stats.requestBytes,
+          responseBytes: stats.responseBytes,
+          usage: tokenUsage,
+        });
       } catch (_) {}
     };
   }
   forwardHttp(req, res, {host: '127.0.0.1', port: backendPort, path: req.url,
-    method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '', onDone, onReqChunk);
+    method: req.method, headers: backendHeaders(req, false, key.authorization)}, 502, '', onDone, onReqChunk, onResChunk);
 });
 
 server.on('upgrade', (req, client, clientHead) => {
@@ -445,7 +501,13 @@ server.on('upgrade', (req, client, clientHead) => {
 });
 
 // Under the supervisor, a replaced gateway finishes its requests before it exits.
-const flushAll = () => { try { workers.flushUsage(); } catch (_) {} try { metrics.flush(); } catch (_) {} };
+const flushAll = () => {
+  try { workers.flushUsage(); } catch (_) {}
+  try { metrics.flush(); } catch (_) {}
+  try { tokenTracker.flush(); } catch (_) {}
+  try { if (lazyProviderConnect) lazyProviderConnect.close(); } catch (_) {}
+  if (headlessResumeTimer) clearInterval(headlessResumeTimer);
+};
 installGracefulDrain(server, {beforeExit: flushAll});
 process.on('exit', flushAll);
 process.once('SIGTERM', () => { flushAll(); process.exit(0); });
