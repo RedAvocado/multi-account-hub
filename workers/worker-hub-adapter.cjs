@@ -3,6 +3,7 @@
 // Connects the headless worker admin API (/workers/v1/*) to the existing
 // gateway/portal services (worker pool, token tracker, metrics, accounts,
 // pauses, live quota, and interactive OAuth provider sign-in).
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const {WorkerError} = require('./worker-service.cjs');
@@ -111,22 +112,29 @@ function createWorkerHubAdapter({
     }
     const rawAccounts = Array.isArray(snap?.accounts) ? snap.accounts : [];
 
-    let quotaById = {};
+    let quotaByKey = {};
     if (includeQuota && usage && rawAccounts.length > 0) {
       try {
         const actor = resolveAdminActor();
-        const q = await withTimeout(usage.listForUser(actor), QUOTA_TIMEOUT_MS);
+        const fn = typeof usage.getForUser === 'function' ? usage.getForUser : usage.listForUser;
+        const q = await withTimeout(fn(actor), QUOTA_TIMEOUT_MS);
         const list = Array.isArray(q?.accounts) ? q.accounts : Array.isArray(q) ? q : [];
         for (const item of list) {
-          if (item?.id) quotaById[item.id] = item;
+          if (!item) continue;
+          if (item.id) quotaByKey[item.id] = item;
+          if (item.provider && item.email) {
+            quotaByKey[`${item.provider}:${String(item.email).toLowerCase()}`] = item;
+          }
         }
       } catch (_) {
-        quotaById = {};
+        quotaByKey = {};
       }
     }
 
     const accounts = rawAccounts.map(acc => {
-      const q = quotaById[acc.id] || null;
+      const idHash = crypto.createHash('sha256').update(acc.id).digest('hex');
+      const emailKey = acc.provider && acc.email ? `${acc.provider}:${String(acc.email).toLowerCase()}` : '';
+      const q = quotaByKey[acc.id] || quotaByKey[idHash] || (emailKey ? quotaByKey[emailKey] : null) || null;
       return {
         id: acc.id,
         provider: acc.provider,
@@ -142,7 +150,12 @@ function createWorkerHubAdapter({
         quota: q ? {
           checkedAt: q.checkedAt || null,
           plan: q.plan || q.planType || null,
-          windows: q.windows || [],
+          windows: (Array.isArray(q.windows) ? q.windows : []).map(w => ({
+            label: w.label || w.name || 'win',
+            remainingPct: typeof w.remaining === 'number' ? w.remaining : (typeof w.remainingPct === 'number' ? w.remainingPct : null),
+            resetsAt: w.resetsAt || null,
+          })),
+          burnRates: q.burnRates || null,
           error: q.error || null,
         } : null,
       };
