@@ -304,3 +304,127 @@ index 0000000..74800c8
 +	}
 +	return earliest.Sub(now), true
 +}
+diff --git a/internal/runtime/executor/antigravity_executor_buildrequest_test.go b/internal/runtime/executor/antigravity_executor_buildrequest_test.go
+index 69e7a1c..c345c0a 100644
+--- a/internal/runtime/executor/antigravity_executor_buildrequest_test.go
++++ b/internal/runtime/executor/antigravity_executor_buildrequest_test.go
+@@ -204,6 +204,24 @@ func TestAntigravityBuildRequestUsesDerivedSessionIDAndPreservesExplicit(t *test
+ 	}
+ }
+ 
++func TestAntigravityGenerateStableSessionIDScansMultimodalParts(t *testing.T) {
++	t.Parallel()
++
++	textFirst := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"refine chunk 0"}]}]}}`)
++	mediaFirst := []byte(`{"request":{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}},{"text":"refine chunk 0"}]}]}}`)
++	mediaFirstTurn2 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}},{"text":"refine chunk 0"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"fix"}]}]}}`)
++
++	want := generateStableSessionID(textFirst)
++	got1 := generateStableSessionID(mediaFirst)
++	got2 := generateStableSessionID(mediaFirstTurn2)
++	if got1 != want {
++		t.Fatalf("media-first sessionId = %q, want %q (same as text-first)", got1, want)
++	}
++	if got2 != want {
++		t.Fatalf("media-first turn 2 sessionId = %q, want %q", got2, want)
++	}
++}
++
+ func TestAntigravityBuildRequest_PreservesIndependentWebSearchRequestType(t *testing.T) {
+ 	body := buildRequestBodyFromRawPayload(t, "gemini-3.1-flash-lite", []byte(`{
+ 		"requestType": "web_search",
+diff --git a/internal/runtime/executor/antigravity_executor_request.go b/internal/runtime/executor/antigravity_executor_request.go
+index 9faf97d..0617f22 100644
+--- a/internal/runtime/executor/antigravity_executor_request.go
++++ b/internal/runtime/executor/antigravity_executor_request.go
+@@ -716,6 +716,15 @@ func generateStableSessionID(payload []byte) string {
+ 			return true
+ 		}
+ 		text := content.Get("parts.0.text").String()
++		if text == "" {
++			content.Get("parts").ForEach(func(_, part gjson.Result) bool {
++				if candidate := part.Get("text").String(); candidate != "" {
++					text = candidate
++					return false
++				}
++				return true
++			})
++		}
+ 		if text == "" {
+ 			return true
+ 		}
+diff --git a/internal/runtime/executor/helps/derived_session.go b/internal/runtime/executor/helps/derived_session.go
+index 7dd359b..22f0380 100644
+--- a/internal/runtime/executor/helps/derived_session.go
++++ b/internal/runtime/executor/helps/derived_session.go
+@@ -46,13 +46,24 @@ func stableProviderSessionUUID(provider string, kind string, identityValue strin
+ 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
+ }
+ 
+-// DerivedAntigravitySessionID maps a derived session identity to Antigravity's negative decimal format.
++// DerivedAntigravitySessionID maps a derived session identity to Antigravity's
++// negative decimal format, falling back to a canonical session identity (for
++// example from an explicit Session-Id header, where session.Enrich clears the
++// derived key) so KV cache affinity stays pinned across turns.
+ func DerivedAntigravitySessionID(metadataSets ...map[string]any) string {
+-	derivedID := DerivedSessionID(metadataSets...)
+-	if derivedID == "" {
+-		return ""
++	if derivedID := DerivedSessionID(metadataSets...); derivedID != "" {
++		return formatAntigravitySessionHash("derived-session", derivedID)
++	}
++	for _, metadata := range metadataSets {
++		if canonicalID := metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey); canonicalID != "" {
++			return formatAntigravitySessionHash("canonical-session", canonicalID)
++		}
+ 	}
+-	sum := sha256.Sum256([]byte("cli-proxy-api:antigravity:derived-session\x00" + derivedID))
++	return ""
++}
++
++func formatAntigravitySessionHash(kind string, identityValue string) string {
++	sum := sha256.Sum256([]byte("cli-proxy-api:antigravity:" + kind + "\x00" + identityValue))
+ 	value := int64(binary.BigEndian.Uint64(sum[:8])) & 0x7FFFFFFFFFFFFFFF
+ 	return "-" + strconv.FormatInt(value, 10)
+ }
+diff --git a/internal/runtime/executor/helps/derived_session_test.go b/internal/runtime/executor/helps/derived_session_test.go
+index 5d5759e..96f493a 100644
+--- a/internal/runtime/executor/helps/derived_session_test.go
++++ b/internal/runtime/executor/helps/derived_session_test.go
+@@ -67,3 +67,36 @@ func TestDerivedSessionProviderMappingsRequireIdentity(t *testing.T) {
+ 		t.Fatalf("DerivedAntigravitySessionID() = %q, want empty", got)
+ 	}
+ }
++
++func TestDerivedAntigravitySessionIDFallsBackToCanonicalSession(t *testing.T) {
++	t.Parallel()
++
++	canonicalOnly := map[string]any{
++		cliproxyexecutor.CanonicalSessionIDMetadataKey: "header:refine:proj-1:c0",
++	}
++	canonicalID := DerivedAntigravitySessionID(canonicalOnly)
++	if matched := regexp.MustCompile(`^-[0-9]+$`).MatchString(canonicalID); !matched {
++		t.Fatalf("canonical Antigravity mapping = %q, want negative decimal", canonicalID)
++	}
++	if repeated := DerivedAntigravitySessionID(nil, canonicalOnly); repeated != canonicalID {
++		t.Fatalf("canonical Antigravity mapping is not stable: first=%q repeated=%q", canonicalID, repeated)
++	}
++
++	derivedAndCanonical := map[string]any{
++		cliproxyexecutor.DerivedSessionIDMetadataKey:   "ctx:v1:derived-root",
++		cliproxyexecutor.CanonicalSessionIDMetadataKey: "header:refine:proj-1:c0",
++	}
++	derivedOnly := map[string]any{
++		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-root",
++	}
++	if got, want := DerivedAntigravitySessionID(derivedAndCanonical), DerivedAntigravitySessionID(derivedOnly); got != want {
++		t.Fatalf("expected derived identity to take precedence: got=%q want=%q", got, want)
++	}
++	// Even when the raw value string matches, derived and canonical namespaces stay distinct.
++	sameRawDerived := map[string]any{
++		cliproxyexecutor.DerivedSessionIDMetadataKey: "header:refine:proj-1:c0",
++	}
++	if DerivedAntigravitySessionID(sameRawDerived) == canonicalID {
++		t.Fatalf("derived and canonical namespaces collided on %q", canonicalID)
++	}
++}
