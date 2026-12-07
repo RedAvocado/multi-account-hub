@@ -56,6 +56,7 @@ function createWorkerHubAdapter({
       email: owner.email,
       role: 'admin',
       enabled: owner.enabled === true,
+      headlessAdmin: owner.owner === true && owner.role === 'admin',
     };
   }
 
@@ -159,7 +160,7 @@ function createWorkerHubAdapter({
   async function setPause(input) {
     if (!admin) throw new WorkerError(503, 'Account administration is not available.');
     const actor = resolveAdminActor();
-    if (!actor.enabled) {
+    if (!actor.enabled && !actor.headlessAdmin) {
       throw new WorkerError(503, `Hub admin '${actor.name}' is disabled. Enable it on the hub first.`);
     }
     const result = await admin.setPause(actor, {id: input.id, until: input.until});
@@ -170,7 +171,7 @@ function createWorkerHubAdapter({
   async function setSharing(input) {
     if (!admin) throw new WorkerError(503, 'Account administration is not available.');
     const actor = resolveAdminActor();
-    if (!actor.enabled) {
+    if (!actor.enabled && !actor.headlessAdmin) {
       throw new WorkerError(503, `Hub admin '${actor.name}' is disabled. Enable it on the hub first.`);
     }
     let version = input.version;
@@ -281,7 +282,7 @@ function createWorkerHubAdapter({
   async function providerStart(adminKey, input) {
     if (!providerConnect) throw new WorkerError(503, 'Provider sign-in is not available.');
     const actor = resolveAdminActor(adminKey);
-    if (!actor.enabled) {
+    if (!actor.enabled && !actor.headlessAdmin) {
       throw new WorkerError(503, `Hub admin '${actor.name}' is disabled. Enable it on the hub first.`);
     }
     syncedFlows.delete(actor.id);

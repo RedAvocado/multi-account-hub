@@ -474,7 +474,7 @@ function createAdministration({directory, authDir, management = managementClient
     const [config, accounts, gateway] = await Promise.all([management('GET'), Promise.resolve().then(readAccounts), Promise.resolve().then(gatewayUsers)]);
     validateConfig(config);
     if (requiredVersion && version(config, gateway) !== requiredVersion) throw new AdminError(409, 'Access changed elsewhere. Refresh and try again.');
-    const actor = gateway.filter(user => user.name === identity.name && user.email?.toLowerCase() === identity.email.toLowerCase() && user.enabled);
+    const actor = gateway.filter(user => user.name === identity.name && user.email?.toLowerCase() === identity.email.toLowerCase() && (user.enabled || (identity.headlessAdmin === true && user.owner === true && user.role === 'admin')));
     const account = accounts.find(item => item.id === id);
     if (actor.length !== 1 || !account || account.owner !== identity.name || account.disabled) throw new AdminError(403, 'Only the account owner can change sharing.');
     if (!['personal','team'].includes(visibility)) throw new AdminError(400, 'Choose personal or team sharing.');
@@ -551,7 +551,7 @@ function createAdministration({directory, authDir, management = managementClient
       if (!policies) throw new AdminError(503, 'Account ownership is unavailable.');
       const [config, accounts, gateway] = await Promise.all([management('GET'),Promise.resolve().then(readAccounts),Promise.resolve().then(gatewayUsers)]);
       validateConfig(config);
-      if (gateway.filter(user => user.name === identity.name && user.email?.toLowerCase() === identity.email.toLowerCase() && user.enabled).length !== 1) throw new AdminError(403, 'Your hub access is disabled.');
+      if (gateway.filter(user => user.name === identity.name && user.email?.toLowerCase() === identity.email.toLowerCase() && (user.enabled || (identity.headlessAdmin === true && user.owner === true && user.role === 'admin'))).length !== 1) throw new AdminError(403, 'Your hub access is disabled.');
       const matches = [];
       for (const account of accounts) {
         if (account.provider !== record.type) continue;
@@ -597,7 +597,8 @@ function createAdministration({directory, authDir, management = managementClient
           (input.until !== null && typeof input.until !== 'string')) throw new AdminError(400, 'Invalid pause setting.');
       const accounts = readAccounts();
       const actors = gatewayUsers().filter(user => user.name === identity?.name &&
-        user.email?.toLowerCase() === String(identity?.email || '').toLowerCase() && user.enabled);
+        user.email?.toLowerCase() === String(identity?.email || '').toLowerCase() &&
+        (user.enabled || (identity?.headlessAdmin === true && user.owner === true && user.role === 'admin')));
       const account = accounts.find(item => item.id === input.id);
       if (actors.length !== 1) throw new AdminError(403, 'Your hub access is disabled.');
       if (!account || account.disabled) throw new AdminError(404, 'That account is not available.');
