@@ -33,6 +33,17 @@ test('parseUsageFromTail handles Gemini usageMetadata, OpenAI Responses usage, a
     totalTokens: 580,
   });
 
+  // GPT-6 Responses events include a large per-item "attribution" block before top-level counters.
+  const bigAttribution = Array.from({length: 40}, (_, i) => `"msg_${i}":{"input_tokens":10,"output_tokens":1,"cached_tokens":0}`).join(',');
+  const oaiGpt6 = `data: {"type":"response.completed","response":{"usage":{"attribution":{"items":{${bigAttribution}}},"input_tokens":2757,"input_tokens_details":{"cached_tokens":2560},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":2764}}}`;
+  assert.deepEqual(parseUsageFromTail(oaiGpt6), {
+    inputTokens: 2757,
+    outputTokens: 7,
+    thoughtTokens: 3,
+    cachedTokens: 2560,
+    totalTokens: 2764,
+  });
+
   const insp = createResponseUsageInspector({});
   insp.feed(Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":310,"cache_read_input_tokens":50}}}\n'));
   insp.feed(Buffer.from('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":45}}\n'));

@@ -98,7 +98,9 @@ function parseUsageFromTail(text) {
   }
   const usageIdx = text.lastIndexOf('"usage"');
   if (usageIdx >= 0) {
-    const slice = text.slice(usageIdx, usageIdx + 2048);
+    // OpenAI GPT-6 Responses events include a verbose per-item "attribution" map
+    // before the top-level input_tokens/output_tokens/input_tokens_details fields.
+    const slice = text.slice(usageIdx, usageIdx + 16384);
     const input = readNumField(slice, 'input_tokens') || readNumField(slice, 'prompt_tokens');
     const output = readNumField(slice, 'output_tokens') || readNumField(slice, 'completion_tokens');
     const thought = readNumField(slice, 'reasoning_tokens');
