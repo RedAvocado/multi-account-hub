@@ -220,7 +220,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
   function json(res, status, body) { respond(res, status, JSON.stringify(body), 'application/json; charset=utf-8'); }
   function redirect(res, destination) { res.writeHead(303, {Location: destination}); res.end(); }
   function shell(title, body, scripts = '') {
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>${title}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/portal.css">${scripts}</head><body>${body}</body></html>`;
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/portal.css">${scripts}</head><body>${body}</body></html>`;
   }
   function brand() {
     return '<a class="brand" href="/"><img src="/dittodub-white.svg" alt="DittoDub" width="104" height="15"><span>Multi-Account Hub</span></a>';
