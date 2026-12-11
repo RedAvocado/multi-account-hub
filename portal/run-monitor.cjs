@@ -12,6 +12,7 @@ const {createClaudeExtraUsagePolicy}=require('./claude-extra-usage-policy.cjs');
 const {createResetCreditWatcher}=require('./reset-credit-watcher.cjs');
 const {createCreditUsageWatcher}=require('./credit-usage-watcher.cjs');
 const {createPlanChangeWatcher}=require('./plan-change-watcher.cjs');
+const {createWeeklyResetWatcher}=require('./weekly-reset-watcher.cjs');
 process.umask(0o077);
 const directory=path.join(process.env.HOME,'.local/share/cliproxy-hub');
 const authDir=path.join(process.env.HOME,'.cli-proxy-api');
@@ -31,8 +32,16 @@ try {
     return monitor.accountLabel({...file,email});
   }});
 } catch (_) {console.error('Credit usage watcher could not start; check its private state.');}
+// On reset day, tell the team when a weekly limit with more than 20% unused resets.
+let weeklyResetWatcher;
+try {
+  weeklyResetWatcher=createWeeklyResetWatcher({directory,authDir,enqueue:monitor.enqueue});
+} catch (_) {console.error('Weekly reset watcher could not start; check weekly-reset-watcher.json.');}
 const routingUsage=createRoutingUsage({directory,history:createUsageHistory({directory}),usage,
-  onSnapshot:snapshot=>creditWatcher?.observe(snapshot)});
+  onSnapshot(snapshot) {
+    try {creditWatcher?.observe(snapshot);} catch (_) {}
+    try {weeklyResetWatcher?.observe(snapshot);} catch (_) {}
+  }});
 const planWatcher=createPlanChangeWatcher({directory,usage:planUsage,enqueue:monitor.enqueue,accountLabel:monitor.accountLabel});
 const claudePolicy=createClaudeExtraUsagePolicy({directory,authDir});
 // Keep an optional watcher failure isolated from quota feeds and model traffic.
