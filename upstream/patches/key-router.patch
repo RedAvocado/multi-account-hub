@@ -1,8 +1,8 @@
 diff --git a/go.mod b/go.mod
-index 2e159d4..22b997e 100644
+index 2e159d4..20b43b7 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -1,6 +1,6 @@
+@@ -1,11 +1,13 @@
  module github.com/tuzilj1/cliproxyapi-key-router
  
 -go 1.26.0
@@ -10,8 +10,25 @@ index 2e159d4..22b997e 100644
  
  require (
  	github.com/router-for-me/CLIProxyAPI/v8 v8.0.0
+ 	gopkg.in/yaml.v3 v3.0.1
+ )
+ 
++require github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
++
+ // Build against the CLIProxyAPI source checkout matching the deployed image.
+ replace github.com/router-for-me/CLIProxyAPI/v8 => ../CLIProxyAPI
+diff --git a/go.sum b/go.sum
+index a62c313..b6ea9b9 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,3 +1,5 @@
++github.com/MoeForge/moego v0.1.0-alpha.5 h1:/pFyEhm0GYdOGfwawNjzLx+DoDQVoCI0dLsu8Sbpac8=
++github.com/MoeForge/moego v0.1.0-alpha.5/go.mod h1:SBNiQjCpWC3IEBMKFBOwOyhhQ3jywMrISqCwJTdr4aA=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 diff --git a/main.go b/main.go
-index 3a3a1b3..c207d79 100644
+index 3a3a1b3..d217d52 100644
 --- a/main.go
 +++ b/main.go
 @@ -50,7 +50,9 @@ import (
@@ -29,7 +46,7 @@ index 3a3a1b3..c207d79 100644
  )
  
 -const pluginVersion = "0.5.0"
-+const pluginVersion = "0.9.0"
++const pluginVersion = "0.10.1"
  
  // configUIPath is the resource path shown as a menu page in the management panel,
  // served at /v0/resource/plugins/key-router/config.
@@ -188,7 +205,7 @@ index 3a3a1b3..c207d79 100644
  	logf(table, "user=%s model=%s: rejected, none of %d candidate(s) is allowed", user.Name, req.Model, len(req.Candidates))
  	return okEnvelope(pluginapi.SchedulerPickResponse{
  		Handled:      true,
-@@ -356,18 +393,114 @@ func pickAuth(raw []byte) ([]byte, error) {
+@@ -356,18 +393,116 @@ func pickAuth(raw []byte) ([]byte, error) {
  	})
  }
  
@@ -248,7 +265,13 @@ index 3a3a1b3..c207d79 100644
 +	key := hex.EncodeToString(digest[:])
 +	affinity.Lock()
 +	defer affinity.Unlock()
-+	if binding, ok := affinity.bindings[key]; ok && now.Before(binding.expires) && !drainingWithAlternative(binding.authID, candidates, req.Model, quotas, now) {
++	eligible := 1
++	for eligible < len(candidates) && candidates[eligible].Priority == candidates[0].Priority {
++		eligible++
++	}
++	if binding, ok := affinity.bindings[key]; ok && now.Before(binding.expires) &&
++		!drainingWithAlternative(binding.authID, candidates, req.Model, quotas, now) &&
++		!expiringAlternative(binding.authID, candidates[:eligible], req.Model, quotas, now) {
 +		// A healthy fallback session remains warm when a primary recovers.
 +		// Primary preference governs new bindings, not every tool call.
 +		for _, candidate := range primary {
@@ -286,10 +309,6 @@ index 3a3a1b3..c207d79 100644
 +			delete(affinity.bindings, oldest)
 +		}
 +	}
-+	eligible := 1
-+	for eligible < len(candidates) && candidates[eligible].Priority == candidates[0].Priority {
-+		eligible++
-+	}
 +	choice := weightedAccount(candidates[:eligible], req.Model, key, quotas, now)
 +	if choice == "" {
 +		return "", false
@@ -307,7 +326,7 @@ index 3a3a1b3..c207d79 100644
  }
  
  // tier classifies an account for a user; primary wins over access.
-@@ -388,6 +521,12 @@ func matchesAny(rules []string, candidate pluginapi.SchedulerAuthCandidate) bool
+@@ -388,6 +523,12 @@ func matchesAny(rules []string, candidate pluginapi.SchedulerAuthCandidate) bool
  	note := strings.ToLower(candidate.Attributes["note"])
  	provider := strings.ToLower(candidate.Provider)
  	for _, rule := range rules {
@@ -320,7 +339,7 @@ index 3a3a1b3..c207d79 100644
  		if ruleProvider, identity, scoped := strings.Cut(rule, ":"); scoped {
  			if ruleProvider == provider && containsToken(id, identity) {
  				return true
-@@ -429,9 +568,7 @@ func isIdentityChar(c byte) bool {
+@@ -429,9 +570,7 @@ func isIdentityChar(c byte) bool {
  // ?key=). Request headers are a fallback for hosts without caller_scope.
  func (t *routingTable) userFor(opts pluginapi.SchedulerOptions) *userConfig {
  	if scope, _ := opts.Metadata["caller_scope"].(string); scope != "" {
@@ -331,7 +350,7 @@ index 3a3a1b3..c207d79 100644
  	}
  	get := func(name string) string {
  		for key, values := range opts.Headers {
-@@ -480,8 +617,9 @@ func handleManagement(raw []byte) ([]byte, error) {
+@@ -480,8 +619,9 @@ func handleManagement(raw []byte) ([]byte, error) {
  	})
  }
  
@@ -345,10 +364,10 @@ index 3a3a1b3..c207d79 100644
  func loadedConfig() *routingTable {
 diff --git a/quota.go b/quota.go
 new file mode 100644
-index 0000000..6ff108d
+index 0000000..056ae1f
 --- /dev/null
 +++ b/quota.go
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,443 @@
 +package main
 +
 +import (
@@ -504,9 +523,19 @@ index 0000000..6ff108d
 +// outrank a fuller account renewing next week. The admission reserve still
 +// excludes draining accounts whenever a healthy alternative exists.
 +func quotaScore(candidate pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) (float64, bool, float64) {
++	score, known, headroom, _ := quotaAssessment(candidate, model, snapshot, now)
++	return score, known, headroom
++}
++
++// quotaAssessment also returns the plan-renewal pace: the multiple of the
++// normal spend rate needed to use the remaining quota before a day-or-longer
++// window renews (Inf when none applies). Banked resets are excluded: they are
++// only worth something if someone redeems them, so the quota is not certainly
++// lost and they keep their weighted preference instead.
++func quotaAssessment(candidate pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) (float64, bool, float64, float64) {
 +	headroom, known := quotaHeadroom(candidate, model, snapshot, now)
 +	if !known {
-+		return 0, false, headroom
++		return 0, false, headroom, math.Inf(1)
 +	}
 +	weight, pace := math.Inf(1), math.Inf(1)
 +	usable := math.Max(0, (headroom/100-0.03)/0.97)
@@ -525,6 +554,7 @@ index 0000000..6ff108d
 +			pace = math.Min(pace, usable/left)
 +		}
 +	}
++	renewalPace := pace
 +	var bankedDeadline time.Time
 +	bankedSoon := false
 +	if candidate.Provider == "codex" {
@@ -552,7 +582,37 @@ index 0000000..6ff108d
 +	if used && bankedSoon {
 +		bankedMultiplier = 1
 +	}
-+	return math.Max(0.0025, weight) * bankedMultiplier, true, headroom
++	return math.Max(0.0025, weight) * bankedMultiplier, true, headroom, renewalPace
++}
++
++// drainPace is the expiry pace at which an account stops sharing load. At
++// that point it holds far more quota than ordinary traffic can spend before
++// the quota is lost (for example 45% of a week with eight hours left, or 15%
++// with two). Every new session and every pinned session then moves to it,
++// until its own admission reserve or a provider cooldown removes it.
++const drainPace = maxExpiryWeight
++
++// mustDrain reports whether a candidate's expiring quota must take all load.
++// Unknown or stale quota never qualifies, and a draining account never does.
++func mustDrain(candidate pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) bool {
++	_, known, headroom, pace := quotaAssessment(candidate, model, snapshot, now)
++	return known && headroom > admissionReserve && !math.IsInf(pace, 1) && pace >= drainPace
++}
++
++// expiringAlternative reports whether a pinned account should hand its
++// session to another candidate whose expiring quota must take all load.
++func expiringAlternative(authID string, candidates []pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) bool {
++	other := false
++	for _, candidate := range candidates {
++		if !mustDrain(candidate, model, snapshot, now) {
++			continue
++		}
++		if candidate.ID == authID {
++			return false
++		}
++		other = true
++	}
++	return other
 +}
 +
 +// windowDuration prefers the reported length and falls back to the label.
@@ -655,6 +715,21 @@ index 0000000..6ff108d
 +			healthy = true
 +		}
 +	}
++	urgent := make([]bool, len(candidates))
++	anyUrgent := false
++	for i, candidate := range candidates {
++		urgent[i] = mustDrain(candidate, model, snapshot, now)
++		anyUrgent = anyUrgent || urgent[i]
++	}
++	if anyUrgent {
++		// Expiring quota takes every new session. Several urgent accounts
++		// still share by score; unknown and unhurried accounts wait.
++		for i := range candidates {
++			if !urgent[i] {
++				weights[i], known[i] = 0, true
++			}
++		}
++	}
 +	for i := range candidates {
 +		if known[i] {
 +			if healthy && headrooms[i] <= admissionReserve {
@@ -738,10 +813,10 @@ index 0000000..6ff108d
 +}
 diff --git a/quota_test.go b/quota_test.go
 new file mode 100644
-index 0000000..1d1da19
+index 0000000..b29a4d0
 --- /dev/null
 +++ b/quota_test.go
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,751 @@
 +package main
 +
 +import (
@@ -1072,6 +1147,14 @@ index 0000000..1d1da19
 +				snapshot.Accounts[id] = quota
 +			}
 +			ordinary := shareOf(candidates, snapshot, now, "distant-91")
++			if !banked {
++				// Plan quota renewing in three hours is certainly lost: the
++				// accounts that cannot otherwise spend it take all load.
++				if ordinary != 0 || shareOf(candidates, snapshot, now, "high-80") < 0.3 {
++					t.Fatalf("expiring plan quota must take all load, distant got %.2f%%", ordinary*100)
++				}
++				return
++			}
 +			if ordinary <= 0 || ordinary >= 0.05 {
 +				t.Fatalf("distant renewal should keep a small nonzero share, got %.2f%%", ordinary*100)
 +			}
@@ -1226,18 +1309,70 @@ index 0000000..1d1da19
 +	}
 +}
 +
-+func TestNearResetQuotaGetsStrongUrgencyPull(t *testing.T) {
++func TestNearResetQuotaTakesAllLoad(t *testing.T) {
 +	now := time.Now()
-+	// The soon account has less headroom, but its weekly quota resets in under
-+	// an hour. The scheduler should spend most new sessions there before that
-+	// quota disappears, while preserving a meaningful share for the later reset.
++	// The soon account has less headroom, but most of a week's quota resets
++	// in under an hour. Ordinary traffic cannot spend it in time, so every new
++	// session goes there, including what fresh or unknown accounts would get.
 +	candidates, snapshot := expiryFixture(now, map[string][2]float64{
 +		"soon":  {34, 0.75},
 +		"later": {66, 6.7 * 24},
 +	})
-+	share := shareOf(candidates, snapshot, now, "soon")
-+	if share < 0.92 || share > 0.96 {
-+		t.Fatalf("quota resetting within an hour should receive most new sessions, got %.2f%%", share*100)
++	candidates = append(candidates, pluginapi.SchedulerAuthCandidate{ID: "unknown", Provider: "codex"})
++	if share := shareOf(candidates, snapshot, now, "soon"); share != 1 {
++		t.Fatalf("quota expiring within an hour should take every new session, got %.2f%%", share*100)
++	}
++}
++
++func TestDrainModeThresholdAndExits(t *testing.T) {
++	now := time.Now()
++	for _, tc := range []struct {
++		name      string
++		remaining float64
++		hours     float64
++		want      bool
++	}{
++		{"45% left, 90 minutes", 45, 1.5, true},
++		{"45% left, 8 hours", 45, 8, true},
++		{"45% left, 12 hours", 45, 12, false},
++		{"15% left, 2 hours", 15, 2, true},
++		{"10% left, 2 hours", 10, 2, false},
++		{"5% left, 1 hour", 5, 1, false},
++		{"at reserve", 3, 0.5, false},
++	} {
++		candidates, snapshot := expiryFixture(now, map[string][2]float64{"a": {tc.remaining, tc.hours}})
++		if got := mustDrain(candidates[0], "gpt-6-sol", snapshot, now); got != tc.want {
++			t.Errorf("%s: mustDrain=%v, want %v", tc.name, got, tc.want)
++		}
++	}
++	// Two expiring accounts still share by score.
++	candidates, snapshot := expiryFixture(now, map[string][2]float64{"x": {60, 1}, "y": {60, 1}, "z": {90, 150}})
++	if x, y := shareOf(candidates, snapshot, now, "x"), shareOf(candidates, snapshot, now, "y"); x+y != 1 || x < 0.4 || y < 0.4 {
++		t.Fatalf("urgent accounts should split all load, got %.2f/%.2f", x, y)
++	}
++}
++
++func TestPinnedSessionsMoveToExpiringQuotaAndBack(t *testing.T) {
++	now := time.Now()
++	user := &userConfig{Name: "drain-migration-test"}
++	req := pluginapi.SchedulerPickRequest{Provider: "codex", Model: "gpt-6-sol",
++		Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"canonical_session_id": "pinned"}}}
++	calm, calmSnapshot := expiryFixture(now, map[string][2]float64{"other": {90, 150}})
++	if got, _ := bestForSession(user, req, calm, nil, calmSnapshot, now); got != "other" {
++		t.Fatalf("setup: got %q", got)
++	}
++	candidates, snapshot := expiryFixture(now, map[string][2]float64{"other": {90, 150}, "soon": {45, 1.5}})
++	if got, _ := bestForSession(user, req, candidates, nil, snapshot, now); got != "soon" {
++		t.Fatalf("pinned session stayed on %q while expiring quota needs the load", got)
++	}
++	// A rate-limited urgent account is not offered; the session falls back.
++	if got, _ := bestForSession(user, req, calm, nil, calmSnapshot, now); got != "other" {
++		t.Fatalf("fallback while the urgent account is cooling down: got %q", got)
++	}
++	// Once the urgent account reaches its reserve, sessions leave it.
++	_, drained := expiryFixture(now, map[string][2]float64{"other": {90, 150}, "soon": {2, 1.5}})
++	if got, _ := bestForSession(user, req, candidates, nil, drained, now); got != "other" {
++		t.Fatalf("session stayed on a drained account: got %q", got)
 +	}
 +}
 +

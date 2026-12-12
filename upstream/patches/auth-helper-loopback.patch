@@ -1,6 +1,8 @@
+diff --git a/internal/auth/claude/oauth_server.go b/internal/auth/claude/oauth_server.go
+index a6ebe2f7..bc2be06f 100644
 --- a/internal/auth/claude/oauth_server.go
 +++ b/internal/auth/claude/oauth_server.go
-@@ -87,7 +87,7 @@
+@@ -87,7 +87,7 @@ func (s *OAuthServer) Start() error {
  	mux.HandleFunc("/success", s.handleSuccess)
  
  	s.server = &http.Server{
@@ -9,7 +11,7 @@
  		Handler:      mux,
  		ReadTimeout:  10 * time.Second,
  		WriteTimeout: 10 * time.Second,
-@@ -298,7 +298,7 @@
+@@ -298,7 +298,7 @@ func (s *OAuthServer) sendResult(result *OAuthResult) {
  // Returns:
  //   - bool: True if the port is available, false otherwise
  func (s *OAuthServer) isPortAvailable() bool {
@@ -18,14 +20,3 @@
  	listener, err := net.Listen("tcp", addr)
  	if err != nil {
  		return false
---- a/sdk/auth/antigravity.go
-+++ b/sdk/auth/antigravity.go
-@@ -209,7 +209,7 @@ func startAntigravityCallbackServer(port int) (*http.Server, int, <-chan callbac
- 	if port <= 0 {
- 		port = antigravity.CallbackPort
- 	}
--	addr := fmt.Sprintf(":%d", port)
-+	addr := fmt.Sprintf("127.0.0.1:%d", port)
- 	listener, err := net.Listen("tcp", addr)
- 	if err != nil {
- 		return nil, 0, nil, err

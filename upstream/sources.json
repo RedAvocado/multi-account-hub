@@ -3,7 +3,7 @@
   "projects": {
     "proxy": {
       "url": "https://github.com/router-for-me/CLIProxyAPI.git",
-      "commit": "d946c4fba6fc9a5cfbca1f3d85184d62ad2fb683",
+      "commit": "8aaf875c8dddf577d47f57b01206bdffa255ddbb",
       "directory": "CLIProxyAPI",
       "patch": "proxy-guard.patch"
     },

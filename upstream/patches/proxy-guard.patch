@@ -1,8 +1,71 @@
+diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
+index ea0b455b..dedb4600 100644
+--- a/sdk/cliproxy/auth/conductor_cooldown.go
++++ b/sdk/cliproxy/auth/conductor_cooldown.go
+@@ -125,6 +125,40 @@ func transientRateLimitRetryAfter(now time.Time, retryAfter *time.Duration, disa
+ 	return recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+ }
+ 
++func transientErrorCooldownCap() time.Duration {
++	seconds := transientErrorCooldownSeconds.Load()
++	if seconds <= 0 {
++		return 0
++	}
++	return time.Duration(seconds) * time.Second
++}
++
++// cappedTransientFailureRetryAfter resolves the cooldown for transient 408/5xx
++// failures. When transient-error-cooldown-seconds is positive, it acts as an
++// upper bound on upstream Retry-After hints so long overload backoffs (such as
++// Codex's ~360s server_is_overloaded hint) cannot park every healthy account
++// in the hub pool simultaneously.
++func cappedTransientFailureRetryAfter(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
++	if disableCooling {
++		return time.Time{}
++	}
++	seconds := transientErrorCooldownSeconds.Load()
++	if seconds < 0 {
++		return time.Time{}
++	}
++	if seconds > 0 {
++		capDur := time.Duration(seconds) * time.Second
++		if retryAfter != nil && *retryAfter > 0 && *retryAfter < capDur {
++			return now.Add(*retryAfter)
++		}
++		return now.Add(capDur)
++	}
++	if retryAfter != nil && *retryAfter > 0 {
++		return now.Add(*retryAfter)
++	}
++	return now.Add(transientErrorCooldown)
++}
++
+ func recoverableFailureRetryAfterWithHint(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
+ 	if disableCooling {
+ 		return time.Time{}
+@@ -2693,7 +2727,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
+ 								}
+ 							}
+ 						case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
+-							state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
++							state.NextRetryAfter = cappedTransientFailureRetryAfter(now, result.RetryAfter, disableCooling)
+ 							state.Unavailable = !state.NextRetryAfter.IsZero()
+ 						default:
+ 							state.NextRetryAfter = recoverableFailureRetryAfter(now, disableCooling)
+@@ -5785,7 +5819,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
+ 			auth.NextRetryAfter = next
+ 		case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
+ 			auth.StatusMessage = "transient upstream error"
+-			auth.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
++			auth.NextRetryAfter = cappedTransientFailureRetryAfter(now, retryAfter, disableCooling)
+ 			auth.Unavailable = !auth.NextRetryAfter.IsZero()
+ 		default:
+ 			if auth.StatusMessage == "" {
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
-index 7cdacb7..fda674d 100644
+index c1937ef0..212ad392 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -28,6 +28,11 @@ func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
+@@ -33,6 +33,11 @@ func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
  }
  
  func (m *Manager) hasPluginScheduler() bool {
@@ -14,7 +77,7 @@ index 7cdacb7..fda674d 100644
  	if m == nil {
  		return false
  	}
-@@ -43,6 +48,8 @@ func (m *Manager) hasPluginScheduler() bool {
+@@ -48,6 +53,8 @@ func (m *Manager) hasPluginScheduler() bool {
  	return true
  }
  
@@ -23,29 +86,29 @@ index 7cdacb7..fda674d 100644
  func pluginSchedulerWantsAcrossPriorities(scheduler PluginScheduler) bool {
  	if scheduler == nil {
  		return false
-@@ -1817,6 +1824,9 @@ func (m *Manager) routeAwareSelectionRequired(auth *Auth, routeModel string) boo
- 
+@@ -2646,6 +2653,9 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
  func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
  	if m.HomeEnabled() {
+ 		clearSchedulerSelectionID(opts.Metadata)
 +		if hubRequireScheduler {
 +			return nil, nil, &Error{Code: "auth_unavailable", Message: "hub account router is unavailable in Home mode"}
 +		}
  		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
  		return auth, exec, err
  	}
-@@ -1893,6 +1903,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
- 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errPick)
+@@ -2771,6 +2781,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+ 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, effectiveTried, errPick)
  		return nil, nil, errPick
  	}
 +	if !handled && hubRequireScheduler {
 +		return nil, nil, &Error{Code: "auth_unavailable", Message: "hub account router is unavailable"}
 +	}
  	if !handled {
- 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
- 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
-@@ -2088,6 +2101,9 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
- func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+ 		if len(excluded) > 0 {
+ 			candidates = filterAuthsExcluding(candidates, excluded)
+@@ -3020,6 +3033,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
  	opts.EnsureMetadata()
+ 	clearSchedulerSelectionID(opts.Metadata)
  	if m.HomeEnabled() {
 +		if hubRequireScheduler {
 +			return nil, nil, &Error{Code: "auth_unavailable", Message: "hub account router is unavailable in Home mode"}
@@ -53,55 +116,103 @@ index 7cdacb7..fda674d 100644
  		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
  		return auth, exec, err
  	}
-@@ -2148,6 +2164,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
- 
+@@ -3151,6 +3167,9 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
  func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
  	if m.HomeEnabled() {
+ 		clearSchedulerSelectionID(opts.Metadata)
 +		if hubRequireScheduler {
 +			return nil, nil, "", &Error{Code: "auth_unavailable", Message: "hub account router is unavailable in Home mode"}
 +		}
  		return m.pickNextViaHome(ctx, model, opts, tried)
  	}
- 
-@@ -2239,6 +2258,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
- 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errPick)
+ 	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
+@@ -3291,6 +3310,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 		m.warnLogAuthUnavailable(ctx, providers, model, opts, effectiveTried, errPick)
  		return nil, nil, "", errPick
  	}
 +	if !handled && hubRequireScheduler {
 +		return nil, nil, "", &Error{Code: "auth_unavailable", Message: "hub account router is unavailable"}
 +	}
  	if !handled {
- 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
- 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
-@@ -2274,12 +2296,18 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
- func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+ 		if len(excluded) > 0 {
+ 			candidates = filterAuthsExcluding(candidates, excluded)
+@@ -3387,6 +3409,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
  	opts.EnsureMetadata()
+ 	clearSchedulerSelectionID(opts.Metadata)
  	if m.HomeEnabled() {
 +		if hubRequireScheduler {
 +			return nil, nil, "", &Error{Code: "auth_unavailable", Message: "hub account router is unavailable in Home mode"}
 +		}
  		return m.pickNextViaHome(ctx, model, opts, tried)
  	}
- 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
- 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+ 	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
+@@ -3397,6 +3422,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
+ 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
  
- 	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+ 	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 +		if hubRequireScheduler {
 +			return m.pickNextMixedHub(ctx, providers, model, opts, tried)
 +		}
  		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
  	}
  
+@@ -3749,6 +3777,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
+ 			return &poolRetryAfterError{cause: lastErr}
+ 		}
+ 		if snap.hasUnblocked {
++			if capDur := transientErrorCooldownCap(); capDur > 0 {
++				if hint := errorRetryAfterHintDuration(lastErr, now); hint > capDur {
++					return &poolRetryAfterError{cause: lastErr, deadline: now.Add(capDur)}
++				}
++			}
+ 			return lastErr
+ 		}
+ 		deadline := snap.earliest
+@@ -3756,8 +3789,16 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
+ 			deadline = selectionCooldownDeadline
+ 		}
+ 		if deadline.IsZero() {
++			if capDur := transientErrorCooldownCap(); capDur > 0 {
++				if hint := errorRetryAfterHintDuration(lastErr, now); hint > capDur {
++					return &poolRetryAfterError{cause: lastErr, deadline: now.Add(capDur)}
++				}
++			}
+ 			return lastErr
+ 		}
++		if capDur := transientErrorCooldownCap(); capDur > 0 && deadline.After(now.Add(capDur)) {
++			deadline = now.Add(capDur)
++		}
+ 		return &poolRetryAfterError{cause: lastErr, deadline: deadline}
+ 	default:
+ 		return lastErr
+@@ -3808,8 +3849,16 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
+ 				deadline = failedDeadline
+ 			}
+ 		}
++		if capDur := transientErrorCooldownCap(); capDur > 0 && deadline.After(now.Add(capDur)) {
++			deadline = now.Add(capDur)
++		}
+ 		return &poolRetryAfterError{cause: err, deadline: deadline}
+ 	}
++	if capDur := transientErrorCooldownCap(); capDur > 0 {
++		if hint := errorRetryAfterHintDuration(err, now); hint > capDur {
++			return &poolRetryAfterError{cause: err, deadline: now.Add(capDur)}
++		}
++	}
+ 	return err
+ }
+ 
 diff --git a/sdk/cliproxy/auth/hub_router_guard_test.go b/sdk/cliproxy/auth/hub_router_guard_test.go
 new file mode 100644
-index 0000000..5935885
+index 00000000..bae085c2
 --- /dev/null
 +++ b/sdk/cliproxy/auth/hub_router_guard_test.go
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,173 @@
 +package auth
 +
 +import (
 +	"context"
++	"net/http"
 +	"testing"
 +	"time"
 +
@@ -206,9 +317,73 @@ index 0000000..5935885
 +		t.Fatalf("canceled request must not wait, got auth=%v err=%v", auth, err)
 +	}
 +}
++
++func TestHubGuardCapsTransient5xxCooldownHint(t *testing.T) {
++	prev := transientErrorCooldownSeconds.Load()
++	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prev) })
++
++	now := time.Now().UTC().Truncate(time.Second)
++	longHint := 359 * time.Second
++	shortHint := 2 * time.Second
++
++	transientErrorCooldownSeconds.Store(5)
++	if got := cappedTransientFailureRetryAfter(now, &longHint, false); !got.Equal(now.Add(5 * time.Second)) {
++		t.Fatalf("capped 359s hint = %v, want +5s (%v)", got.Sub(now), now.Add(5*time.Second))
++	}
++	if got := cappedTransientFailureRetryAfter(now, &shortHint, false); !got.Equal(now.Add(2 * time.Second)) {
++		t.Fatalf("short 2s hint = %v, want +2s", got.Sub(now))
++	}
++	if got := cappedTransientFailureRetryAfter(now, nil, false); !got.Equal(now.Add(5 * time.Second)) {
++		t.Fatalf("nil hint = %v, want +5s", got.Sub(now))
++	}
++
++	transientErrorCooldownSeconds.Store(0)
++	if got := cappedTransientFailureRetryAfter(now, &longHint, false); !got.Equal(now.Add(longHint)) {
++		t.Fatalf("uncapped default = %v, want +359s", got.Sub(now))
++	}
++}
++
++type hubOverloadHintErr struct {
++	status int
++	retry  time.Duration
++}
++
++func (e hubOverloadHintErr) Error() string              { return "server_is_overloaded" }
++func (e hubOverloadHintErr) StatusCode() int            { return e.status }
++func (e hubOverloadHintErr) RetryAfter() *time.Duration { r := e.retry; return &r }
++
++func TestHubGuardClampsTerminalOverloadRetryAfter(t *testing.T) {
++	prev := transientErrorCooldownSeconds.Load()
++	transientErrorCooldownSeconds.Store(3)
++	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prev) })
++
++	m := NewManager(nil, &RoundRobinSelector{}, nil)
++	if _, err := m.Register(context.Background(), &Auth{ID: "codex-a", Provider: "codex"}); err != nil {
++		t.Fatal(err)
++	}
++	now := time.Now().UTC()
++	raw := hubOverloadHintErr{status: http.StatusBadGateway, retry: 359 * time.Second}
++	annotated := m.annotatePoolCooldownTerminalErrorWithAttemptedAt(
++		context.Background(),
++		[]string{"codex"},
++		"gpt-6.3-astra",
++		cliproxyexecutor.Options{},
++		raw,
++		time.Time{},
++		map[string]struct{}{"codex-a": {}},
++		now,
++	)
++	if !HasTrustedRetryDeadline(annotated) {
++		t.Fatalf("expected HasTrustedRetryDeadline=true, got %T", annotated)
++	}
++	hdr := SafeResponseHeaders(annotated)
++	if got := hdr.Get("Retry-After"); got != "3" && got != "2" && got != "4" {
++		t.Fatalf("clamped Retry-After = %q, want ~3s", got)
++	}
++}
 diff --git a/sdk/cliproxy/auth/hub_router_wait.go b/sdk/cliproxy/auth/hub_router_wait.go
 new file mode 100644
-index 0000000..74800c8
+index 00000000..d684d163
 --- /dev/null
 +++ b/sdk/cliproxy/auth/hub_router_wait.go
 @@ -0,0 +1,92 @@
@@ -279,7 +454,7 @@ index 0000000..74800c8
 +		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 +			continue
 +		}
-+		if !eligibility.allows(candidate) {
++		if !eligibility.allows(candidate, model) {
 +			continue
 +		}
 +		if _, ok := providerSet[executorKeyFromAuth(candidate)]; !ok {
@@ -303,128 +478,4 @@ index 0000000..74800c8
 +		return 0, false
 +	}
 +	return earliest.Sub(now), true
-+}
-diff --git a/internal/runtime/executor/antigravity_executor_buildrequest_test.go b/internal/runtime/executor/antigravity_executor_buildrequest_test.go
-index 69e7a1c..c345c0a 100644
---- a/internal/runtime/executor/antigravity_executor_buildrequest_test.go
-+++ b/internal/runtime/executor/antigravity_executor_buildrequest_test.go
-@@ -204,6 +204,24 @@ func TestAntigravityBuildRequestUsesDerivedSessionIDAndPreservesExplicit(t *test
- 	}
- }
- 
-+func TestAntigravityGenerateStableSessionIDScansMultimodalParts(t *testing.T) {
-+	t.Parallel()
-+
-+	textFirst := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"refine chunk 0"}]}]}}`)
-+	mediaFirst := []byte(`{"request":{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}},{"text":"refine chunk 0"}]}]}}`)
-+	mediaFirstTurn2 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}},{"text":"refine chunk 0"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"fix"}]}]}}`)
-+
-+	want := generateStableSessionID(textFirst)
-+	got1 := generateStableSessionID(mediaFirst)
-+	got2 := generateStableSessionID(mediaFirstTurn2)
-+	if got1 != want {
-+		t.Fatalf("media-first sessionId = %q, want %q (same as text-first)", got1, want)
-+	}
-+	if got2 != want {
-+		t.Fatalf("media-first turn 2 sessionId = %q, want %q", got2, want)
-+	}
-+}
-+
- func TestAntigravityBuildRequest_PreservesIndependentWebSearchRequestType(t *testing.T) {
- 	body := buildRequestBodyFromRawPayload(t, "gemini-3.1-flash-lite", []byte(`{
- 		"requestType": "web_search",
-diff --git a/internal/runtime/executor/antigravity_executor_request.go b/internal/runtime/executor/antigravity_executor_request.go
-index 9faf97d..0617f22 100644
---- a/internal/runtime/executor/antigravity_executor_request.go
-+++ b/internal/runtime/executor/antigravity_executor_request.go
-@@ -716,6 +716,15 @@ func generateStableSessionID(payload []byte) string {
- 			return true
- 		}
- 		text := content.Get("parts.0.text").String()
-+		if text == "" {
-+			content.Get("parts").ForEach(func(_, part gjson.Result) bool {
-+				if candidate := part.Get("text").String(); candidate != "" {
-+					text = candidate
-+					return false
-+				}
-+				return true
-+			})
-+		}
- 		if text == "" {
- 			return true
- 		}
-diff --git a/internal/runtime/executor/helps/derived_session.go b/internal/runtime/executor/helps/derived_session.go
-index 7dd359b..22f0380 100644
---- a/internal/runtime/executor/helps/derived_session.go
-+++ b/internal/runtime/executor/helps/derived_session.go
-@@ -46,13 +46,24 @@ func stableProviderSessionUUID(provider string, kind string, identityValue strin
- 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
- }
- 
--// DerivedAntigravitySessionID maps a derived session identity to Antigravity's negative decimal format.
-+// DerivedAntigravitySessionID maps a derived session identity to Antigravity's
-+// negative decimal format, falling back to a canonical session identity (for
-+// example from an explicit Session-Id header, where session.Enrich clears the
-+// derived key) so KV cache affinity stays pinned across turns.
- func DerivedAntigravitySessionID(metadataSets ...map[string]any) string {
--	derivedID := DerivedSessionID(metadataSets...)
--	if derivedID == "" {
--		return ""
-+	if derivedID := DerivedSessionID(metadataSets...); derivedID != "" {
-+		return formatAntigravitySessionHash("derived-session", derivedID)
-+	}
-+	for _, metadata := range metadataSets {
-+		if canonicalID := metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey); canonicalID != "" {
-+			return formatAntigravitySessionHash("canonical-session", canonicalID)
-+		}
- 	}
--	sum := sha256.Sum256([]byte("cli-proxy-api:antigravity:derived-session\x00" + derivedID))
-+	return ""
-+}
-+
-+func formatAntigravitySessionHash(kind string, identityValue string) string {
-+	sum := sha256.Sum256([]byte("cli-proxy-api:antigravity:" + kind + "\x00" + identityValue))
- 	value := int64(binary.BigEndian.Uint64(sum[:8])) & 0x7FFFFFFFFFFFFFFF
- 	return "-" + strconv.FormatInt(value, 10)
- }
-diff --git a/internal/runtime/executor/helps/derived_session_test.go b/internal/runtime/executor/helps/derived_session_test.go
-index 5d5759e..96f493a 100644
---- a/internal/runtime/executor/helps/derived_session_test.go
-+++ b/internal/runtime/executor/helps/derived_session_test.go
-@@ -67,3 +67,36 @@ func TestDerivedSessionProviderMappingsRequireIdentity(t *testing.T) {
- 		t.Fatalf("DerivedAntigravitySessionID() = %q, want empty", got)
- 	}
- }
-+
-+func TestDerivedAntigravitySessionIDFallsBackToCanonicalSession(t *testing.T) {
-+	t.Parallel()
-+
-+	canonicalOnly := map[string]any{
-+		cliproxyexecutor.CanonicalSessionIDMetadataKey: "header:refine:proj-1:c0",
-+	}
-+	canonicalID := DerivedAntigravitySessionID(canonicalOnly)
-+	if matched := regexp.MustCompile(`^-[0-9]+$`).MatchString(canonicalID); !matched {
-+		t.Fatalf("canonical Antigravity mapping = %q, want negative decimal", canonicalID)
-+	}
-+	if repeated := DerivedAntigravitySessionID(nil, canonicalOnly); repeated != canonicalID {
-+		t.Fatalf("canonical Antigravity mapping is not stable: first=%q repeated=%q", canonicalID, repeated)
-+	}
-+
-+	derivedAndCanonical := map[string]any{
-+		cliproxyexecutor.DerivedSessionIDMetadataKey:   "ctx:v1:derived-root",
-+		cliproxyexecutor.CanonicalSessionIDMetadataKey: "header:refine:proj-1:c0",
-+	}
-+	derivedOnly := map[string]any{
-+		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-root",
-+	}
-+	if got, want := DerivedAntigravitySessionID(derivedAndCanonical), DerivedAntigravitySessionID(derivedOnly); got != want {
-+		t.Fatalf("expected derived identity to take precedence: got=%q want=%q", got, want)
-+	}
-+	// Even when the raw value string matches, derived and canonical namespaces stay distinct.
-+	sameRawDerived := map[string]any{
-+		cliproxyexecutor.DerivedSessionIDMetadataKey: "header:refine:proj-1:c0",
-+	}
-+	if DerivedAntigravitySessionID(sameRawDerived) == canonicalID {
-+		t.Fatalf("derived and canonical namespaces collided on %q", canonicalID)
-+	}
 +}
