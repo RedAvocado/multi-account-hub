@@ -1,3 +1,187 @@
+diff --git a/internal/api/server.go b/internal/api/server.go
+index 5a497729..0650bc3b 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -248,6 +248,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
+ 	managementasset.SetCurrentConfig(cfg)
+ 	auth.SetQuotaCooldownDisabled(cfg.DisableCooling)
+ 	auth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
++	auth.SetOverloadHoldSeconds(cfg.OverloadHoldSeconds)
+ 	applySignatureCacheConfig(nil, cfg)
+ 	applyClaudeToolSearchConfig(cfg)
+ 	// Initialize management handler
+diff --git a/internal/api/server_reload.go b/internal/api/server_reload.go
+index dc18d900..eaef8ae7 100644
+--- a/internal/api/server_reload.go
++++ b/internal/api/server_reload.go
+@@ -119,6 +119,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
+ 	if oldCfg == nil || oldCfg.TransientErrorCooldownSeconds != cfg.TransientErrorCooldownSeconds {
+ 		auth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
+ 	}
++	if oldCfg == nil || oldCfg.OverloadHoldSeconds != cfg.OverloadHoldSeconds {
++		auth.SetOverloadHoldSeconds(cfg.OverloadHoldSeconds)
++	}
+ 
+ 	if oldCfg != nil && oldCfg.DisableImageGeneration != cfg.DisableImageGeneration {
+ 		log.Infof("disable-image-generation updated: %v -> %v", oldCfg.DisableImageGeneration, cfg.DisableImageGeneration)
+diff --git a/internal/config/config.go b/internal/config/config.go
+index c263dbe1..744d64f6 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -127,6 +127,11 @@ type Config struct {
+ 	// forbids positive cooldown waits; it does not disable same-round credential
+ 	// failover or immediate additional rounds allowed by RequestRetry.
+ 	MaxRetryInterval int `yaml:"max-retry-interval" json:"max-retry-interval"`
++	// OverloadHoldSeconds (hub patch) keeps a Codex request open for up to this
++	// many seconds while every retry pass ends in a provider overload or
++	// admission limit, rerunning the pass with backoff instead of failing.
++	// Plain HTTP requests are held for at most 75 seconds. 0 disables it.
++	OverloadHoldSeconds int `yaml:"overload-hold-seconds" json:"overload-hold-seconds"`
+ 
+ 	// QuotaExceeded defines the behavior when a quota is exceeded.
+ 	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`
+diff --git a/internal/config/config_v8.go b/internal/config/config_v8.go
+index 61d24b85..30bc02c6 100644
+--- a/internal/config/config_v8.go
++++ b/internal/config/config_v8.go
+@@ -84,6 +84,7 @@ func buildV8Paths() []configPath {
+ 		{"force-model-prefix", "routing.force-model-prefix"},
+ 		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
+ 		{"max-retry-interval", "routing.retry.max-retry-interval"},
++		{"overload-hold-seconds", "routing.retry.overload-hold-seconds"},
+ 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
+ 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
+ 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
+diff --git a/internal/config/parse.go b/internal/config/parse.go
+index a4b72428..c40515d8 100644
+--- a/internal/config/parse.go
++++ b/internal/config/parse.go
+@@ -72,6 +72,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
+ 	cfg.DisableCooling = false
+ 	cfg.SaveCooldownStatus = false
+ 	cfg.TransientErrorCooldownSeconds = 0
++	cfg.OverloadHoldSeconds = 0
+ 	cfg.DisableImageGeneration = DisableImageGenerationOff
+ 	cfg.WebsocketAuth = true
+ 	cfg.Pprof.Enable = false
+diff --git a/internal/runtime/executor/codex_executor_terminal.go b/internal/runtime/executor/codex_executor_terminal.go
+index d70c1e38..971d8821 100644
+--- a/internal/runtime/executor/codex_executor_terminal.go
++++ b/internal/runtime/executor/codex_executor_terminal.go
+@@ -473,7 +473,7 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
+ 		if candidate == "" {
+ 			continue
+ 		}
+-		if strings.EqualFold(candidate, "turn_rate_limit_exceeded") {
++		if isCodexTransientRouteLimitCode(candidate) {
+ 			return true
+ 		}
+ 		hasOtherCode = true
+@@ -511,6 +511,18 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
+ 	return false
+ }
+ 
++// isCodexTransientRouteLimitCode reports the admission codes Codex uses when
++// the model or route is briefly at capacity while the account still has
++// quota. Hub patch: route_rate_limit_exceeded arrives without a Retry-After
++// during model-wide overload; treating it as a quota 429 escalated every
++// account into exponential "quota" cooldowns (64s and up) and ended requests
++// that a short cooldown would have kept alive.
++func isCodexTransientRouteLimitCode(code string) bool {
++	code = strings.TrimSpace(code)
++	return strings.EqualFold(code, "turn_rate_limit_exceeded") ||
++		strings.EqualFold(code, "route_rate_limit_exceeded")
++}
++
+ // codexErrorCodeOf returns the dedicated error code across the layouts the
+ // Codex upstream uses.
+ func codexErrorCodeOf(errorBody []byte) string {
+@@ -529,7 +541,7 @@ func codexErrorCodeOf(errorBody []byte) string {
+ // rate_limit_exceeded rejection is never downgraded by message text.
+ func isCodexTransientCapacityError(errorBody []byte) bool {
+ 	if code := codexErrorCodeOf(errorBody); code != "" &&
+-		!strings.EqualFold(code, "turn_rate_limit_exceeded") &&
++		!isCodexTransientRouteLimitCode(code) &&
+ 		!strings.EqualFold(code, "model_at_capacity") &&
+ 		!strings.EqualFold(code, "model_is_at_capacity") {
+ 		return false
+diff --git a/internal/runtime/executor/codex_route_rate_limit_hub_test.go b/internal/runtime/executor/codex_route_rate_limit_hub_test.go
+new file mode 100644
+index 00000000..0879e009
+--- /dev/null
++++ b/internal/runtime/executor/codex_route_rate_limit_hub_test.go
+@@ -0,0 +1,38 @@
++package executor
++
++import (
++	"net/http"
++	"testing"
++)
++
++// Hub patch: during model-wide overload Codex answers
++// route_rate_limit_exceeded without a Retry-After. It must cool only the
++// model briefly, never escalate the account's quota backoff.
++func TestHubRouteRateLimitIsTransientCapacity(t *testing.T) {
++	body := []byte(`{"detail":"Rate limit exceeded","error":{"code":"route_rate_limit_exceeded","message":"Rate limit exceeded"}}`)
++	err := newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, body, false)
++	if !err.transientRateLimit {
++		t.Fatal("route_rate_limit_exceeded must be a transient capacity rejection")
++	}
++	if err.credentialScoped {
++		t.Fatal("route_rate_limit_exceeded must not be scoped to the account's quota")
++	}
++	if err.code != http.StatusTooManyRequests {
++		t.Fatalf("status = %d, want 429", err.code)
++	}
++}
++
++func TestHubUsageLimitStaysQuota(t *testing.T) {
++	body := []byte(`{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}`)
++	err := newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, body, false)
++	if err.transientRateLimit {
++		t.Fatal("a real usage limit must not be treated as transient capacity")
++	}
++}
++
++func TestHubGenericRateLimitKeepsExistingHandling(t *testing.T) {
++	body := []byte(`{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`)
++	if newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, body, false).transientRateLimit {
++		t.Fatal("generic rate_limit_exceeded keeps its existing 429 handling")
++	}
++}
+diff --git a/internal/watcher/diff/config_diff.go b/internal/watcher/diff/config_diff.go
+index e54f2f91..fabbf582 100644
+--- a/internal/watcher/diff/config_diff.go
++++ b/internal/watcher/diff/config_diff.go
+@@ -76,6 +76,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
+ 	if oldCfg.SaveCooldownStatus != newCfg.SaveCooldownStatus {
+ 		changes = append(changes, fmt.Sprintf("save-cooldown-status: %t -> %t", oldCfg.SaveCooldownStatus, newCfg.SaveCooldownStatus))
+ 	}
++	if oldCfg.OverloadHoldSeconds != newCfg.OverloadHoldSeconds {
++		changes = append(changes, fmt.Sprintf("overload-hold-seconds: %d -> %d", oldCfg.OverloadHoldSeconds, newCfg.OverloadHoldSeconds))
++	}
+ 	if oldCfg.TransientErrorCooldownSeconds != newCfg.TransientErrorCooldownSeconds {
+ 		changes = append(changes, fmt.Sprintf("transient-error-cooldown-seconds: %d -> %d", oldCfg.TransientErrorCooldownSeconds, newCfg.TransientErrorCooldownSeconds))
+ 	}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_forward.go b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
+index 03569e4e..43482355 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_forward.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
+@@ -984,6 +984,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
+ 			status = http.StatusTooManyRequests
+ 			errText = http.StatusText(status)
+ 		}
++		// Hub patch: a provider overload or admission limit the hub could not
++		// wait out (including every account cooling down because of one) is a
++		// 503, not a 429. Codex presents any 429 as a usage limit and stops the
++		// turn; a 503 makes it reconnect and retry.
++		if !coreauth.HasExplicitSchedulerHTTPStatus(errMsg.Error) && (isResponsesWebsocketOverloadError(errMsg) || coreauth.IsOverloadHoldError(errMsg.Error)) {
++			status = http.StatusServiceUnavailable
++			errText = http.StatusText(status)
++		}
+ 		if errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
+ 			errText = errMsg.Error.Error()
+ 		}
 diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
 index ea0b455b..dedb4600 100644
 --- a/sdk/cliproxy/auth/conductor_cooldown.go
@@ -61,6 +245,36 @@ index ea0b455b..dedb4600 100644
  			auth.Unavailable = !auth.NextRetryAfter.IsZero()
  		default:
  			if auth.StatusMessage == "" {
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 1370b639..32d760fe 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -485,7 +485,12 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
+ 		}
+ 		return resp, unwrapExecutionBoundaryError(errHome)
+ 	}
++	return m.executeWithOverloadHold(ctx, normalized, req, opts, pinnedThread)
++}
+ 
++// executeRounds is one complete non-streaming retry pass (hub patch split out
++// of Execute so executeWithOverloadHold can repeat it).
++func (m *Manager) executeRounds(ctx context.Context, normalized []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, pinnedThread bool) (cliproxyexecutor.Response, error) {
+ 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+ 
+ 	var lastErr error
+@@ -783,7 +788,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
+ 	if errCont != nil {
+ 		return nil, errCont
+ 	}
++	return m.executeStreamWithOverloadHold(ctx, normalized, req, opts, pinnedThread)
++}
+ 
++// executeStreamRounds is one complete streaming retry pass (hub patch split
++// out of ExecuteStream so executeStreamWithOverloadHold can repeat it).
++func (m *Manager) executeStreamRounds(ctx context.Context, normalized []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, pinnedThread bool) (*cliproxyexecutor.StreamResult, error) {
+ 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+ 
+ 	var lastErr error
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
 index c1937ef0..212ad392 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
@@ -202,6 +416,628 @@ index c1937ef0..212ad392 100644
  	return err
  }
  
+diff --git a/sdk/cliproxy/auth/hub_overload_hold.go b/sdk/cliproxy/auth/hub_overload_hold.go
+new file mode 100644
+index 00000000..a9387b2c
+--- /dev/null
++++ b/sdk/cliproxy/auth/hub_overload_hold.go
+@@ -0,0 +1,317 @@
++package auth
++
++import (
++	"context"
++	"errors"
++	"maps"
++	"math/rand/v2"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	log "github.com/sirupsen/logrus"
++)
++
++// Hub patch: hold a Codex request through provider overload instead of
++// failing it.
++//
++// When OpenAI answers server_is_overloaded or a route/turn admission 429 on
++// every account, the normal retry rounds end within seconds and the client
++// sees an error it reports as "retrying" or "out of usage", which stops the
++// session. The overload is model-wide and usually clears within a minute or
++// two, so the hub keeps the request open instead: it reruns the complete
++// retry pass after a growing, jittered pause, until a time budget runs out.
++// The client only sees a turn that takes longer.
++//
++// The budget stays below the client's idle cutoff: Codex closes a stream it
++// hears nothing from for 300s. WebSocket turns are kept alive meanwhile by
++// the proxy's ping loop (streaming.keepalive-seconds). Plain HTTP requests
++// get a shorter budget because nothing reaches the caller before the first
++// byte, and Cloudflare's tunnel gives up on a silent origin after 100s.
++const (
++	overloadHoldHTTPBudgetCap = 75 * time.Second
++	overloadHoldMaxJitter     = time.Second
++)
++
++// overloadHoldSeconds is routing.retry.overload-hold-seconds; 0 turns the
++// hold off.
++var overloadHoldSeconds atomic.Int64
++
++// SetOverloadHoldSeconds configures how long a Codex request may be held
++// through provider overload. 0 or less disables the hold.
++func SetOverloadHoldSeconds(seconds int) {
++	overloadHoldSeconds.Store(int64(seconds))
++}
++
++// overloadHoldBackoff spaces out whole retry passes so the hub does not add
++// to the overload it is waiting out.
++var overloadHoldBackoff = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second}
++
++// overloadHoldNow and overloadHoldJitter are replaced in tests.
++var (
++	overloadHoldNow    = time.Now
++	overloadHoldJitter = func() time.Duration { return rand.N(overloadHoldMaxJitter) }
++)
++
++type overloadHold struct {
++	model    string
++	started  time.Time
++	deadline time.Time
++	cycles   int
++}
++
++// newOverloadHold returns nil when the request is not eligible: Home mode has
++// its own dispatcher, and only Codex is held.
++func (m *Manager) newOverloadHold(ctx context.Context, providers []string, model string) *overloadHold {
++	seconds := overloadHoldSeconds.Load()
++	if seconds <= 0 || m == nil || m.HomeEnabled() || !providersIncludeCodex(providers) {
++		return nil
++	}
++	budget := time.Duration(seconds) * time.Second
++	if !cliproxyexecutor.DownstreamWebsocket(ctx) {
++		budget = min(budget, overloadHoldHTTPBudgetCap)
++	}
++	now := overloadHoldNow()
++	return &overloadHold{model: model, started: now, deadline: now.Add(budget)}
++}
++
++// next returns how long to pause before the next retry pass, or false when
++// that pass could not finish inside the budget.
++func (h *overloadHold) next() (time.Duration, bool) {
++	if h == nil {
++		return 0, false
++	}
++	step := overloadHoldBackoff[min(h.cycles, len(overloadHoldBackoff)-1)]
++	wait := step + overloadHoldJitter()
++	// Leave room for one upstream attempt after the pause; an overloaded
++	// attempt itself takes several seconds to be refused.
++	if overloadHoldNow().Add(wait + step).After(h.deadline) {
++		return 0, false
++	}
++	h.cycles++
++	return wait, true
++}
++
++func (h *overloadHold) elapsed() time.Duration {
++	return overloadHoldNow().Sub(h.started).Round(time.Second)
++}
++
++// overloadHoldMarkers are provider capacity signals that are not the
++// account's fault and clear on their own.
++var overloadHoldMarkers = []string{
++	"server_is_overloaded",
++	"overloaded",
++	"model_at_capacity",
++	"model_is_at_capacity",
++	"at capacity",
++	"route_rate_limit_exceeded",
++	"turn_rate_limit_exceeded",
++}
++
++// overloadHoldExclusions are real plan or credit limits; waiting cannot
++// help, and the client must hear about them.
++var overloadHoldExclusions = []string{
++	"usage_limit_reached",
++	"usage_not_included",
++	"insufficient_quota",
++	"quota_exceeded",
++	"credit_balance_too_low",
++	"credential_quota",
++}
++
++// isOverloadHoldError reports whether err is a transient provider overload
++// that is worth waiting out. The cooldown error returned when every account
++// is paused keeps its upstream cause in the unwrap chain, so the whole chain
++// is inspected.
++func isOverloadHoldError(err error) bool {
++	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return false
++	}
++	if isRequestInvalidError(err) || isTerminalRequestStopError(err) || isCredentialTerminatedError(err) {
++		return false
++	}
++	var text strings.Builder
++	for cur, depth := err, 0; cur != nil && depth < 16; cur, depth = errors.Unwrap(cur), depth+1 {
++		text.WriteString(strings.ToLower(cur.Error()))
++		text.WriteByte('\n')
++		var authErr *Error
++		if errors.As(cur, &authErr) && authErr != nil {
++			text.WriteString(strings.ToLower(authErr.Code))
++			text.WriteByte(' ')
++			text.WriteString(strings.ToLower(authErr.Message))
++			text.WriteByte('\n')
++		}
++	}
++	all := text.String()
++	for _, marker := range overloadHoldExclusions {
++		if strings.Contains(all, marker) {
++			return false
++		}
++	}
++	if isTransientRateLimitError(err) {
++		return true
++	}
++	for _, marker := range overloadHoldMarkers {
++		if strings.Contains(all, marker) {
++			return true
++		}
++	}
++	return false
++}
++
++// IsOverloadHoldError reports a transient provider overload or admission
++// limit (not a plan or credit limit). Handlers use it to report such a
++// failure as 503 so clients do not present it as running out of usage.
++func IsOverloadHoldError(err error) bool {
++	return isOverloadHoldError(err)
++}
++
++func overloadHoldCause(err error) string {
++	text := ""
++	for cur, depth := err, 0; cur != nil && depth < 16; cur, depth = errors.Unwrap(cur), depth+1 {
++		text += strings.ToLower(cur.Error()) + "\n"
++	}
++	for _, marker := range overloadHoldMarkers {
++		if strings.Contains(text, marker) {
++			return marker
++		}
++	}
++	return "transient_rate_limit"
++}
++
++// pauseOverloadHold waits for d unless the caller goes away first.
++func pauseOverloadHold(ctx context.Context, d time.Duration) error {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	timer := time.NewTimer(d)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
++	}
++}
++
++// cloneHoldOptions gives each retry pass its own copy of the request
++// metadata, so state one pass records (attempt trackers, pinned retries)
++// cannot end the next pass early.
++func cloneHoldOptions(opts cliproxyexecutor.Options, base map[string]any) cliproxyexecutor.Options {
++	opts.Metadata = maps.Clone(base)
++	return opts
++}
++
++// peekStreamResultError reports the error carried by a stream result that
++// failed before any output (see streamErrorResult). It never blocks: a live
++// stream is returned unchanged, with any chunk read during the check put
++// back in front.
++func peekStreamResultError(result *cliproxyexecutor.StreamResult) (error, *cliproxyexecutor.StreamResult) {
++	if result == nil || result.Chunks == nil || cap(result.Chunks) != 1 || len(result.Chunks) != 1 {
++		return nil, result
++	}
++	var chunk cliproxyexecutor.StreamChunk
++	var open bool
++	select {
++	case chunk, open = <-result.Chunks:
++	default:
++		return nil, result
++	}
++	if !open {
++		return nil, &cliproxyexecutor.StreamResult{Headers: result.Headers, Chunks: closedStreamChunks()}
++	}
++	if chunk.Err != nil {
++		// A stream whose first chunk is an error failed before any output.
++		// Drain anything behind it so its producer can finish.
++		go func(rest <-chan cliproxyexecutor.StreamChunk) {
++			for range rest {
++			}
++		}(result.Chunks)
++		return chunk.Err, streamErrorResult(result.Headers, chunk.Err)
++	}
++	return nil, &cliproxyexecutor.StreamResult{Headers: result.Headers, Chunks: prependStreamChunk(chunk, result.Chunks)}
++}
++
++func closedStreamChunks() <-chan cliproxyexecutor.StreamChunk {
++	ch := make(chan cliproxyexecutor.StreamChunk)
++	close(ch)
++	return ch
++}
++
++func prependStreamChunk(first cliproxyexecutor.StreamChunk, rest <-chan cliproxyexecutor.StreamChunk) <-chan cliproxyexecutor.StreamChunk {
++	out := make(chan cliproxyexecutor.StreamChunk, 1)
++	out <- first
++	go func() {
++		defer close(out)
++		for chunk := range rest {
++			out <- chunk
++		}
++	}()
++	return out
++}
++
++// executeStreamWithOverloadHold runs the stream retry pass, and repeats it
++// while it ends in a transient overload and the hold budget allows.
++func (m *Manager) executeStreamWithOverloadHold(ctx context.Context, normalized []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, pinnedThread bool) (*cliproxyexecutor.StreamResult, error) {
++	hold := m.newOverloadHold(ctx, normalized, req.Model)
++	if hold == nil {
++		return m.executeStreamRounds(ctx, normalized, req, opts, pinnedThread)
++	}
++	base := maps.Clone(opts.Metadata)
++	for {
++		result, err := m.executeStreamRounds(ctx, normalized, req, cloneHoldOptions(opts, base), pinnedThread)
++		failure := err
++		if failure == nil {
++			failure, result = peekStreamResultError(result)
++		}
++		if failure == nil {
++			if hold.cycles > 0 {
++				log.Infof("overload hold: model=%s recovered after %d extra pass(es), held %s", hold.model, hold.cycles, hold.elapsed())
++			}
++			return result, nil
++		}
++		if !isOverloadHoldError(failure) {
++			return result, err
++		}
++		wait, ok := hold.next()
++		if !ok {
++			log.Warnf("overload hold: model=%s gave up after %d extra pass(es), held %s (cause: %s)", hold.model, hold.cycles, hold.elapsed(), overloadHoldCause(failure))
++			return result, err
++		}
++		log.Infof("overload hold: model=%s pass %d failed (cause: %s); retrying in %s, held %s so far", hold.model, hold.cycles, overloadHoldCause(failure), wait.Round(100*time.Millisecond), hold.elapsed())
++		if errPause := pauseOverloadHold(ctx, wait); errPause != nil {
++			return nil, errPause
++		}
++	}
++}
++
++// executeWithOverloadHold is the non-streaming counterpart.
++func (m *Manager) executeWithOverloadHold(ctx context.Context, normalized []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, pinnedThread bool) (cliproxyexecutor.Response, error) {
++	hold := m.newOverloadHold(ctx, normalized, req.Model)
++	if hold == nil {
++		return m.executeRounds(ctx, normalized, req, opts, pinnedThread)
++	}
++	base := maps.Clone(opts.Metadata)
++	for {
++		resp, err := m.executeRounds(ctx, normalized, req, cloneHoldOptions(opts, base), pinnedThread)
++		if err == nil {
++			if hold.cycles > 0 {
++				log.Infof("overload hold: model=%s recovered after %d extra pass(es), held %s", hold.model, hold.cycles, hold.elapsed())
++			}
++			return resp, nil
++		}
++		if !isOverloadHoldError(err) {
++			return resp, err
++		}
++		wait, ok := hold.next()
++		if !ok {
++			log.Warnf("overload hold: model=%s gave up after %d extra pass(es), held %s (cause: %s)", hold.model, hold.cycles, hold.elapsed(), overloadHoldCause(err))
++			return resp, err
++		}
++		log.Infof("overload hold: model=%s pass %d failed (cause: %s); retrying in %s, held %s so far", hold.model, hold.cycles, overloadHoldCause(err), wait.Round(100*time.Millisecond), hold.elapsed())
++		if errPause := pauseOverloadHold(ctx, wait); errPause != nil {
++			return cliproxyexecutor.Response{}, errPause
++		}
++	}
++}
+diff --git a/sdk/cliproxy/auth/hub_overload_hold_test.go b/sdk/cliproxy/auth/hub_overload_hold_test.go
+new file mode 100644
+index 00000000..3bb7cc34
+--- /dev/null
++++ b/sdk/cliproxy/auth/hub_overload_hold_test.go
+@@ -0,0 +1,293 @@
++package auth
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"sync"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type holdStatusErr struct {
++	code int
++	msg  string
++}
++
++func (e holdStatusErr) Error() string   { return e.msg }
++func (e holdStatusErr) StatusCode() int { return e.code }
++
++const (
++	holdOverloadedBody = `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`
++	holdRouteLimitBody = `{"detail":"Rate limit exceeded","error":{"code":"route_rate_limit_exceeded","message":"Rate limit exceeded"}}`
++	holdUsageLimitBody = `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`
++)
++
++func TestOverloadHoldClassifiesOnlyTransientCapacityFailures(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"overloaded 503", holdStatusErr{503, holdOverloadedBody}, true},
++		{"route rate limit 429", holdStatusErr{429, holdRouteLimitBody}, true},
++		{"every account cooling after overload", newModelCooldownErrorWithCause("gpt-6.3-astra", "codex", 3*time.Second, holdStatusErr{503, holdOverloadedBody}), true},
++		{"pool deadline wrapping overload", &poolRetryAfterError{cause: holdStatusErr{502, holdOverloadedBody}}, true},
++		{"real usage limit", holdStatusErr{429, holdUsageLimitBody}, false},
++		{"cooling because of a usage limit", newModelCooldownErrorWithCause("gpt-6.3-astra", "codex", time.Hour, holdStatusErr{429, holdUsageLimitBody}), false},
++		{"client went away", context.Canceled, false},
++		{"plain server error", holdStatusErr{500, `{"error":{"message":"boom"}}`}, false},
++		{"nil", nil, false},
++	}
++	for _, tc := range cases {
++		if got := isOverloadHoldError(tc.err); got != tc.want {
++			t.Errorf("%s: isOverloadHoldError = %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
++
++func withHoldClock(t *testing.T, start time.Time) *time.Time {
++	t.Helper()
++	now := start
++	prevNow, prevJitter := overloadHoldNow, overloadHoldJitter
++	overloadHoldNow = func() time.Time { return now }
++	overloadHoldJitter = func() time.Duration { return 0 }
++	t.Cleanup(func() { overloadHoldNow, overloadHoldJitter = prevNow, prevJitter })
++	return &now
++}
++
++func withHoldSeconds(t *testing.T, seconds int) {
++	t.Helper()
++	prev := overloadHoldSeconds.Load()
++	SetOverloadHoldSeconds(seconds)
++	t.Cleanup(func() { overloadHoldSeconds.Store(prev) })
++}
++
++func TestOverloadHoldBacksOffWithinBudget(t *testing.T) {
++	now := withHoldClock(t, time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC))
++	withHoldSeconds(t, 240)
++	m := NewManager(nil, &RoundRobinSelector{}, nil)
++	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
++	hold := m.newOverloadHold(ctx, []string{"codex"}, "gpt-6.3-astra")
++	if hold == nil {
++		t.Fatal("expected a hold for a Codex WebSocket turn")
++	}
++	var waits []time.Duration
++	for {
++		wait, ok := hold.next()
++		if !ok {
++			break
++		}
++		waits = append(waits, wait)
++		*now = now.Add(wait + 8*time.Second) // each refused pass takes ~8s upstream
++	}
++	// Passes end at 10s, 22s, 38s, 61s, 84s, 107s, 130s, 153s, 176s, 199s
++	// and 222s; another 15s pause plus a 15s pass would overrun 240s.
++	s := time.Second
++	want := []time.Duration{2 * s, 4 * s, 8 * s, 15 * s, 15 * s, 15 * s, 15 * s, 15 * s, 15 * s, 15 * s, 15 * s}
++	if len(waits) != len(want) {
++		t.Fatalf("waits = %v, want %v", waits, want)
++	}
++	for i := range want {
++		if waits[i] != want[i] {
++			t.Fatalf("waits = %v, want %v", waits, want)
++		}
++	}
++}
++
++func TestOverloadHoldIsOffByDefaultAndShorterForHTTP(t *testing.T) {
++	withHoldClock(t, time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC))
++	m := NewManager(nil, &RoundRobinSelector{}, nil)
++	withHoldSeconds(t, 0)
++	if m.newOverloadHold(context.Background(), []string{"codex"}, "m") != nil {
++		t.Fatal("hold must be off when overload-hold-seconds is 0")
++	}
++	withHoldSeconds(t, 240)
++	if m.newOverloadHold(context.Background(), []string{"claude"}, "m") != nil {
++		t.Fatal("only Codex requests are held")
++	}
++	httpHold := m.newOverloadHold(context.Background(), []string{"codex"}, "m")
++	if got := httpHold.deadline.Sub(httpHold.started); got != overloadHoldHTTPBudgetCap {
++		t.Fatalf("HTTP budget = %v, want %v", got, overloadHoldHTTPBudgetCap)
++	}
++	wsHold := m.newOverloadHold(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{"codex"}, "m")
++	if got := wsHold.deadline.Sub(wsHold.started); got != 240*time.Second {
++		t.Fatalf("WebSocket budget = %v, want 240s", got)
++	}
++}
++
++func TestPeekStreamResultError(t *testing.T) {
++	failure := holdStatusErr{503, holdOverloadedBody}
++	if err, res := peekStreamResultError(streamErrorResult(http.Header{"X-Test": {"1"}}, failure)); err == nil || res == nil {
++		t.Fatalf("error result not recognised: err=%v res=%v", err, res)
++	} else if chunk := <-res.Chunks; !errors.Is(chunk.Err, failure) || res.Headers.Get("X-Test") != "1" {
++		t.Fatalf("rebuilt error result lost its error or headers: %+v", chunk)
++	}
++
++	// A live stream whose first chunk is already buffered keeps that chunk.
++	live := make(chan cliproxyexecutor.StreamChunk, 1)
++	live <- cliproxyexecutor.StreamChunk{Payload: []byte("first")}
++	go func() {
++		live <- cliproxyexecutor.StreamChunk{Payload: []byte("second")}
++		close(live)
++	}()
++	err, res := peekStreamResultError(&cliproxyexecutor.StreamResult{Chunks: live})
++	if err != nil {
++		t.Fatalf("live stream reported as failed: %v", err)
++	}
++	var got []string
++	for chunk := range res.Chunks {
++		got = append(got, string(chunk.Payload))
++	}
++	if len(got) != 2 || got[0] != "first" || got[1] != "second" {
++		t.Fatalf("live stream chunks = %v", got)
++	}
++
++	// An unbuffered live stream is returned untouched without blocking.
++	idle := make(chan cliproxyexecutor.StreamChunk)
++	in := &cliproxyexecutor.StreamResult{Chunks: idle}
++	if err, out := peekStreamResultError(in); err != nil || out != in {
++		t.Fatalf("idle stream changed: err=%v", err)
++	}
++}
++
++// overloadThenOKExecutor refuses the first `failures` attempts the way an
++// overloaded Codex upstream does, then streams a response.
++type overloadThenOKExecutor struct {
++	mu       sync.Mutex
++	failures int
++	calls    int
++	body     string
++	status   int
++}
++
++func (e *overloadThenOKExecutor) Identifier() string { return "codex" }
++
++func (e *overloadThenOKExecutor) attempt() error {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	e.calls++
++	if e.calls <= e.failures {
++		return holdStatusErr{e.status, e.body}
++	}
++	return nil
++}
++
++func (e *overloadThenOKExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	if err := e.attempt(); err != nil {
++		return cliproxyexecutor.Response{}, err
++	}
++	return cliproxyexecutor.Response{Payload: []byte("ok")}, nil
++}
++
++func (e *overloadThenOKExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
++	if err := e.attempt(); err != nil {
++		return nil, err
++	}
++	ch := make(chan cliproxyexecutor.StreamChunk, 1)
++	ch <- cliproxyexecutor.StreamChunk{Payload: []byte("ok")}
++	close(ch)
++	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
++}
++
++func (e *overloadThenOKExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
++	return auth, nil
++}
++
++func (e *overloadThenOKExecutor) CountTokens(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	return cliproxyexecutor.Response{}, nil
++}
++
++func (e *overloadThenOKExecutor) HttpRequest(ctx context.Context, auth *Auth, req *http.Request) (*http.Response, error) {
++	return nil, nil
++}
++
++func holdManager(t *testing.T, exec *overloadThenOKExecutor) *Manager {
++	t.Helper()
++	prevBackoff := overloadHoldBackoff
++	overloadHoldBackoff = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
++	prevCooldown := transientErrorCooldownSeconds.Load()
++	SetTransientErrorCooldownSeconds(-1) // no per-account cooldown, so each pass reaches the executor
++	prevJitter := overloadHoldJitter
++	overloadHoldJitter = func() time.Duration { return 0 }
++	t.Cleanup(func() {
++		overloadHoldBackoff = prevBackoff
++		transientErrorCooldownSeconds.Store(prevCooldown)
++		overloadHoldJitter = prevJitter
++	})
++	m := NewManager(nil, &RoundRobinSelector{}, nil)
++	m.executors["codex"] = exec
++	m.SetRetryConfig(0, 0, 0)
++	if _, err := m.Register(context.Background(), &Auth{ID: "codex-a", Provider: "codex"}); err != nil {
++		t.Fatal(err)
++	}
++	m.SetPluginScheduler(&fakePluginScheduler{pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
++		if len(req.Candidates) == 0 {
++			return pluginapi.SchedulerPickResponse{Handled: true, Reject: true, RejectCode: "auth_unavailable", RejectReason: "none"}, true, nil
++		}
++		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
++	}})
++	return m
++}
++
++func TestOverloadHoldKeepsStreamAliveUntilUpstreamRecovers(t *testing.T) {
++	withHoldSeconds(t, 30)
++	exec := &overloadThenOKExecutor{failures: 3, status: 503, body: holdOverloadedBody}
++	m := holdManager(t, exec)
++	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
++	res, err := m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
++	if err != nil {
++		t.Fatalf("held stream failed: %v", err)
++	}
++	var payload string
++	for chunk := range res.Chunks {
++		if chunk.Err != nil {
++			t.Fatalf("held stream carried an error: %v", chunk.Err)
++		}
++		payload += string(chunk.Payload)
++	}
++	if payload != "ok" || exec.calls != 4 {
++		t.Fatalf("payload=%q after %d upstream calls, want ok after 4", payload, exec.calls)
++	}
++}
++
++func TestOverloadHoldRetriesRouteRateLimitsForNonStreamRequests(t *testing.T) {
++	withHoldSeconds(t, 30)
++	exec := &overloadThenOKExecutor{failures: 2, status: 429, body: holdRouteLimitBody}
++	m := holdManager(t, exec)
++	resp, err := m.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
++	if err != nil || string(resp.Payload) != "ok" || exec.calls != 3 {
++		t.Fatalf("resp=%q err=%v calls=%d, want ok after 3 calls", resp.Payload, err, exec.calls)
++	}
++}
++
++func TestOverloadHoldDoesNotHoldRealUsageLimits(t *testing.T) {
++	withHoldSeconds(t, 30)
++	exec := &overloadThenOKExecutor{failures: 100, status: 429, body: holdUsageLimitBody}
++	m := holdManager(t, exec)
++	if _, err := m.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{}, cliproxyexecutor.Options{}); err == nil {
++		t.Fatal("a real usage limit must reach the client")
++	}
++	if exec.calls != 1 {
++		t.Fatalf("usage limit was retried %d times; it must not be held", exec.calls)
++	}
++}
++
++func TestOverloadHoldStopsWhenTheClientLeaves(t *testing.T) {
++	withHoldSeconds(t, 30)
++	exec := &overloadThenOKExecutor{failures: 1000, status: 503, body: holdOverloadedBody}
++	m := holdManager(t, exec)
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
++	defer cancel()
++	started := time.Now()
++	_, err := m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
++	if err == nil {
++		t.Fatal("expected the cancelled request to end")
++	}
++	if elapsed := time.Since(started); elapsed > 5*time.Second {
++		t.Fatalf("hold ignored the cancelled client for %v", elapsed)
++	}
++}
 diff --git a/sdk/cliproxy/auth/hub_router_guard_test.go b/sdk/cliproxy/auth/hub_router_guard_test.go
 new file mode 100644
 index 00000000..bae085c2
@@ -479,3 +1315,15 @@ index 00000000..d684d163
 +	}
 +	return earliest.Sub(now), true
 +}
+diff --git a/sdk/cliproxy/service_auth.go b/sdk/cliproxy/service_auth.go
+index cdaa890e..41c2816a 100644
+--- a/sdk/cliproxy/service_auth.go
++++ b/sdk/cliproxy/service_auth.go
+@@ -736,6 +736,7 @@ func (s *Service) applyRetryConfig(cfg *config.Config) {
+ 	maxInterval := time.Duration(cfg.MaxRetryInterval) * time.Second
+ 	s.coreManager.SetRetryConfig(cfg.RequestRetry, maxInterval, cfg.MaxRetryCredentials)
+ 	coreauth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
++	coreauth.SetOverloadHoldSeconds(cfg.OverloadHoldSeconds)
+ }
+ 
+ func (s *Service) configureCooldownStateStore(cfg *config.Config) {

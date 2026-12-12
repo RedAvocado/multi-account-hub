@@ -4,6 +4,7 @@
 // Prompts, responses, headers and credentials are never buffered or stored.
 
 const zlib = require('node:zlib');
+const {parseErrorReason} = require('./error-reason.cjs');
 const GEMINI_PATH = /^\/v1beta\/models\/(gemini-[A-Za-z0-9._-]{1,120}):(generateContent|streamGenerateContent|countTokens)$/;
 const VALID_MODEL = /^[A-Za-z0-9._:/-]{1,120}$/;
 const MAX_DEFLATE_BYTES = 256 * 1024;
@@ -395,7 +396,12 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
         const finished = activeTurn;
         activeTurn = null;
         const rateLimited = /rate[_ -]?limit|usage_limit_reached|too_many_requests|\b429\b/i.test(preview || '');
-        try { onTurnEnd?.({...finished, statusCode: rateLimited ? 429 : 500, rateLimited, aborted: false}); } catch (_) {}
+        const errorReason = parseErrorReason(preview || '');
+        // The proxy's error event carries the real HTTP status (503 for an
+        // overloaded provider); fall back to 429/500 when it does not.
+        const eventStatus = errorReason && errorReason.status >= 400 && errorReason.status < 600 ? errorReason.status : null;
+        const statusCode = eventStatus || (rateLimited ? 429 : 500);
+        try { onTurnEnd?.({...finished, statusCode, rateLimited: rateLimited || statusCode === 429, aborted: false, errorReason}); } catch (_) {}
       }
     },
   });

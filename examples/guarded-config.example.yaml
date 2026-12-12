@@ -36,6 +36,13 @@ routing:
   retry:
     request-retry: 3
     max-retry-interval: 30
+    # Hold a Codex turn this long through OpenAI overload / route rate limits,
+    # retrying with backoff, instead of failing it (needs the patched proxy).
+    overload-hold-seconds: 240
+requests:
+  streaming:
+    # Pings every 15s keep held WebSocket turns open through a tunnel.
+    keepalive-seconds: 15
 plugins:
   enabled: true
   dir: "/Users/YOUR_USER/.local/share/cliproxy-hub/plugins"

@@ -107,3 +107,26 @@ test('WebSocket responses inspector tracks masked client turns, TTFT, completion
   assert.equal(events[8].kind, 'end');
   assert.equal(events[8].statusCode, 200);
 });
+
+test('WebSocket error events keep the proxy status and say why the turn failed', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({onTurnEnd: t => ends.push(t)});
+  const turn = () => ws.feedClient(encodeWsFrame(JSON.stringify({type: 'response.create', model: 'gpt-6.3-astra'}), {masked: true}));
+
+  turn();
+  ws.feedServer(encodeWsFrame(JSON.stringify({type: 'error', status: 503, headers: {'Retry-After': '2'},
+    error: {type: 'service_unavailable_error', code: 'server_is_overloaded', message: 'Our servers are currently overloaded.'}})));
+  turn();
+  ws.feedServer(encodeWsFrame(JSON.stringify({type: 'error', status: 429, error: {code: 'model_cooldown',
+    last_upstream_error: 'server_is_overloaded: Our servers are currently overloaded.', reset_seconds: 3}})));
+  turn();
+  ws.feedServer(encodeWsFrame(JSON.stringify({type: 'response.failed', response: {error: {type: 'usage_limit_reached', message: 'quota exhausted'}}})));
+
+  assert.deepEqual(ends.map(t => [t.statusCode, t.rateLimited, t.errorReason.kind, t.errorReason.cause]), [
+    [503, false, 'upstream_overloaded', null],
+    [429, true, 'hub_cooldown', 'upstream_overloaded'],
+    [429, true, 'usage_limit', null],
+  ]);
+  assert.equal(ends[0].errorReason.code, 'server_is_overloaded');
+  assert.equal(ends[0].errorReason.retryAfterSeconds, 2);
+});

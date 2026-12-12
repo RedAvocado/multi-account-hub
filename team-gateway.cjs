@@ -17,6 +17,8 @@ const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
 const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
 const {createMetrics} = require('./portal/metrics-service.cjs');
+const {createGatewayDiagnostics} = require('./portal/gateway-diagnostics.cjs');
+const {createErrorBodyCapture} = require('./portal/error-reason.cjs');
 const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta} = require('./portal/stream-inspector.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
@@ -56,6 +58,10 @@ const metrics = createMetrics({directory});
 const workers = createWorkers({directory});
 const activeInferenceActors = new Map();
 let activeInferenceTotal = 0;
+let openSockets = 0;
+// Outage forensics: health samples and failed-request reasons (no keys or bodies).
+const diagnostics = createGatewayDiagnostics({directory, backendPort,
+  gauges: () => ({inflight: activeTotal, inference: activeInferenceTotal, workersActive: activeWorkers, sockets: openSockets})});
 
 function actorIdForKey(key) {
   if (key.kind === 'worker') return `w:${key.worker.id}`;
@@ -149,13 +155,21 @@ function forwardPortal(req, res) {
 function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDone, onReqChunk, onResChunk) {
   const started = Date.now();
   let requestBytes = 0, responseBytes = 0, statusCode = null, headersAt = null, firstByteAt = null, finished = false;
+  // Why a request did not complete normally, for outage diagnostics.
+  let failure = null, errorCode = null, replyEnded = false;
   const finish = () => {
     if (finished) return;
     finished = true;
     const ended = Date.now();
     const ttftAnchor = firstByteAt ?? headersAt;
     const ttftMs = ttftAnchor !== null ? Math.max(0, ttftAnchor - started) : null;
-    try { onDone?.({statusCode, requestBytes, responseBytes, ttftMs, durationMs: Math.max(0, ended - started)}); } catch (_) {}
+    if (!failure && headersAt !== null && !replyEnded) failure = 'client_closed';
+    if (!failure && headersAt === null) failure = 'client_closed';
+    const stats = {statusCode, requestBytes, responseBytes, ttftMs, durationMs: Math.max(0, ended - started), failure, errorCode};
+    try { onDone?.(stats); } catch (_) {}
+    try {
+      diagnostics.request({...stats, ...(stats.meta || {}), route: options.port === portalPort ? 'portal' : 'api'});
+    } catch (_) {}
   };
   if (onDone || onReqChunk) {
     req.on('data', chunk => {
@@ -173,15 +187,16 @@ function forwardHttp(req, res, options, errorStatus = 502, errorBody = '', onDon
     reply.on('data', chunk => {
       if (firstByteAt === null && chunk.length > 0) firstByteAt = Date.now();
       responseBytes += chunk.length;
-      if (onResChunk) { try { onResChunk(chunk, reply.headers); } catch (_) {} }
+      if (onResChunk) { try { onResChunk(chunk, reply.headers, reply.statusCode); } catch (_) {} }
     });
-    reply.on('error', () => { finish(); res.destroy(); });
-    reply.on('aborted', () => { finish(); res.destroy(); });
-    reply.on('end', finish);
+    reply.on('error', error => { failure ??= 'upstream_aborted'; errorCode ??= error?.code || null; finish(); res.destroy(); });
+    reply.on('aborted', () => { failure ??= 'upstream_aborted'; finish(); res.destroy(); });
+    reply.on('end', () => { replyEnded = true; finish(); });
     res.writeHead(reply.statusCode || 502, reply.headers);
     reply.pipe(res);
   });
-  upstream.on('error', () => {
+  upstream.on('error', error => {
+    if (!finished && !res.destroyed) { failure ??= headersAt === null ? 'upstream_error' : 'upstream_aborted'; errorCode ??= error?.code || null; }
     finish();
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
@@ -322,7 +337,7 @@ const server = http.createServer((req, res) => {
       const name = req.url === '/setup-codex-hub.sh' ? 'setup-codex-team-hub.sh' :
         req.url === '/setup-google-hub.sh' ? 'setup-google-hub.sh' : 'setup-provider-hub.sh';
       const script = renderClientScript(fs.readFileSync(req.url === '/setup-hub-usage.cjs'
-        ? path.join(codeDirectory, 'scripts', 'configure-t3-usage.cjs') : path.join(codeDirectory, 'onboarding', name), 'utf8'), hub);
+        ? path.join(codeDirectory, 'scripts', 'configure-t3-usage.cjs') : path.join(codeDirectory, 'onboarding', name), 'utf8'), hub, req.headers.host);
       if (script.length > 65536) throw new Error('setup script too large');
       res.writeHead(200, {'Content-Type': 'text/plain; charset=utf-8',
         'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store'});
@@ -365,10 +380,13 @@ const server = http.createServer((req, res) => {
     const urlMeta = inferRequestMeta(req.url);
     const slot = urlMeta.operation === 'count_tokens' ? null : beginInference(actorKey);
     const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model', 'stream']);
-    let resInspector = null;
+    let resInspector = null, resHeaders = {};
+    // Keeps the start of 4xx/5xx bodies only, to record why the proxy said no.
+    const errorCapture = slot ? createErrorBodyCapture() : null;
     onReqChunk = inspector ? chunk => inspector.feed(chunk) : undefined;
-    onResChunk = slot ? (chunk, headers) => {
-      if (!resInspector) resInspector = createResponseUsageInspector(headers);
+    onResChunk = slot ? (chunk, headers, status) => {
+      if (!resInspector) { resInspector = createResponseUsageInspector(headers); resHeaders = headers || {}; }
+      try { errorCapture.feed(chunk, status); } catch (_) {}
       resInspector.feed(chunk);
     } : undefined;
     onDone = stats => {
@@ -378,6 +396,10 @@ const server = http.createServer((req, res) => {
         slot.release();
         const body = inspector ? inspector.result() : {};
         const meta = inferRequestMeta(req.url, body.model, body.stream);
+        let errorReason = null;
+        try { errorReason = errorCapture ? errorCapture.result(stats.statusCode, resHeaders) : null; } catch (_) {}
+        stats.meta = {provider: meta.provider, model: meta.model, source: key.kind === 'worker' ? 'worker' : 'member',
+          errorReason, actor: stats.statusCode >= 400 || stats.failure ? diagnostics.actorTag(actorKey) : undefined};
         const tokenUsage = resInspector ? resInspector.result() : null;
         metrics.record({
           provider: meta.provider,
@@ -466,6 +488,13 @@ server.on('upgrade', (req, client, clientHead) => {
         actorKey,
         source: key.kind === 'worker' ? 'worker' : 'member',
       });
+      try {
+        diagnostics.request({route: 'ws', statusCode: turn.statusCode, provider: turn.provider || currentTurn.provider,
+          model: turn.model || currentTurn.model, durationMs: ended - currentTurn.started,
+          ttftMs: currentTurn.firstTokenAt !== null ? currentTurn.firstTokenAt - currentTurn.started : null,
+          source: key.kind === 'worker' ? 'worker' : 'member', errorReason: turn.errorReason || null,
+          actor: turn.statusCode >= 400 ? diagnostics.actorTag(actorKey) : undefined});
+      } catch (_) {}
     },
   });
   let backendSocket;
@@ -494,8 +523,15 @@ server.on('upgrade', (req, client, clientHead) => {
     pendingClient.on('data', chunk => { try { wsInspector.feedClient(chunk); } catch (_) {} });
     backend.on('data', chunk => { try { wsInspector.feedServer(chunk); } catch (_) {} });
   });
-  upstream.on('response', (reply) => { client.end(`HTTP/1.1 ${reply.statusCode} Upstream Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); reply.resume(); });
-  upstream.on('error', () => { if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); });
+  upstream.on('response', (reply) => {
+    try { diagnostics.request({route: 'ws', statusCode: reply.statusCode, source: key.kind === 'worker' ? 'worker' : 'member'}); } catch (_) {}
+    client.end(`HTTP/1.1 ${reply.statusCode} Upstream Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); reply.resume();
+  });
+  upstream.on('error', error => {
+    if (client.destroyed) return;
+    try { diagnostics.request({route: 'ws', statusCode: 0, failure: backendSocket ? 'upstream_aborted' : 'upstream_error', errorCode: error?.code, source: key.kind === 'worker' ? 'worker' : 'member'}); } catch (_) {}
+    client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  });
   client.on('error', () => upstream.destroy());
   upstream.end();
 });
@@ -504,6 +540,7 @@ server.on('upgrade', (req, client, clientHead) => {
 const flushAll = () => {
   try { workers.flushUsage(); } catch (_) {}
   try { metrics.flush(); } catch (_) {}
+  try { diagnostics.stop(); } catch (_) {}
   try { tokenTracker.flush(); } catch (_) {}
   try { if (lazyProviderConnect) lazyProviderConnect.close(); } catch (_) {}
   if (headlessResumeTimer) clearInterval(headlessResumeTimer);
@@ -513,4 +550,6 @@ process.on('exit', flushAll);
 process.once('SIGTERM', () => { flushAll(); process.exit(0); });
 server.headersTimeout = 15000;
 server.requestTimeout = 0; // Long-lived model streams must not be cut off.
+server.on('connection', socket => { openSockets++; socket.once('close', () => { openSockets--; }); });
 server.listen(listenPort, '127.0.0.1');
+diagnostics.start();
