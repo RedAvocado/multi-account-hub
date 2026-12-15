@@ -85,7 +85,9 @@ test('WebSocket responses inspector tracks masked client turns, TTFT, completion
 
   // Turn 3: permessage-deflate compressed response.completed frame (RFC 7692)
   ws.feedClient(encodeWsFrame(JSON.stringify({type: 'response.create', model: 'gpt-5.4'}), {masked: true}));
-  const deflated = zlib.deflateRawSync(Buffer.from(JSON.stringify({type: 'response.completed', response: {id: 'r3'}})));
+  // A real sender sync-flushes (no final block) and strips the 00 00 ff ff tail.
+  const deflated = zlib.deflateRawSync(Buffer.from(JSON.stringify({type: 'response.completed', response: {id: 'r3'}})),
+    {finishFlush: zlib.constants.Z_SYNC_FLUSH});
   const rfc7692Payload = deflated.subarray(0, deflated.length - 4);
   ws.feedServer(encodeWsFrame(rfc7692Payload, {rsv1: true}));
 

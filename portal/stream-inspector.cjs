@@ -251,7 +251,9 @@ function createWsFrameParser({onMessage}) {
         try { onMessage({fields, bytes: msgBytes, preview: previewBuf}); } catch (_) {}
       } else if (msgText && msgCompressed && compressedChunks && compressedBytes > 0 && compressedBytes <= MAX_DEFLATE_BYTES) {
         try {
-          const raw = zlib.inflateRawSync(Buffer.concat([...compressedChunks, DEFLATE_TAIL]), {maxOutputLength: MAX_DEFLATE_BYTES * 2});
+          // RFC 7692 messages end in a sync flush, not a final block, so
+          // inflate must not demand end-of-stream or every message throws.
+          const raw = zlib.inflateRawSync(Buffer.concat([...compressedChunks, DEFLATE_TAIL]), {maxOutputLength: MAX_DEFLATE_BYTES * 2, finishFlush: zlib.constants.Z_SYNC_FLUSH});
           const decInspector = createJsonFieldInspector(['type', 'model']);
           decInspector.feed(raw);
           onMessage({fields: decInspector.result(), bytes: raw.length, preview: raw.subarray(0, 512).toString('utf8')});
