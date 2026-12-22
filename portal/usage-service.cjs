@@ -283,6 +283,16 @@ function planSize(provider, plan, overrides = {}) {
 
 const accountId = account => crypto.createHash('sha256').update(JSON.stringify([account.id, account.provider, account.email])).digest('hex');
 
+// Accounts whose 1w limit resets soonest come first, across providers. Those
+// without a known upcoming 1w reset go last, in their usual order.
+function byWeeklyReset(accounts, now = Date.now()) {
+  const at = account => {
+    const time = Date.parse(account.windows.find(window => window.label === '1w')?.resetsAt);
+    return time > now ? time : Infinity;
+  };
+  return accounts.map(account => [at(account), account])
+    .sort(([left], [right]) => left === right ? 0 : left - right).map(([, account]) => account);
+}
 function createUsage({admin, authDir, management = managementClient(authDir), now = Date.now, details = true, routingCredits = false, history, planSizes = {}}) {
   const withPlanSize = entry => ({...entry, planSize: planSize(entry.provider, entry.plan, planSizes)});
   const cache = new Map();
@@ -746,7 +756,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
     const values = await Promise.all(accounts.map(account => QUOTA_PROVIDERS.has(account.provider)
       ? accountUsage(account, filesPromise, refresh) : NOT_REPORTED));
     const allowedNow = new Map((await authorized(identity)).map(account => [account.id, account]));
-    return {accounts: accounts.flatMap((account, index) => {
+    return {accounts: byWeeklyReset(accounts.flatMap((account, index) => {
       const current = allowedNow.get(account.id);
       if (!current || current.email !== account.email || current.provider !== account.provider || current.personal !== account.personal || current.owner !== account.owner) return [];
       const status = values[index];
@@ -767,7 +777,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
           (account.provider === 'claude' ? CLAUDE_MAX_AGE : MAX_AGE)) ||
           (account.provider === 'claude' && (status.value?.windows || []).some(window =>
             window.resetsAt && Date.parse(window.resetsAt) <= now()))})];
-    })};
+    }), now())};
   }
   async function getPlanSnapshot() {
     const allowed = snapshot => snapshot.accounts.filter(account => !account.disabled &&
@@ -829,4 +839,4 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
   return {getForUser, listForUser, sourceIdForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
 }
 
-module.exports = {createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};
+module.exports = {byWeeklyReset, createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};

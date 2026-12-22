@@ -19,16 +19,11 @@ function providerLogo(id) {
   mark.setAttribute('d', PROVIDER_MARKS[id]); svg.append(mark); box.append(svg);
   return box;
 }
-// The reset that matters for planning is the long one (weekly or monthly). The
-// 5-hour window refills all day, so it only counts when it is all there is.
+// Planning goes by the 1w limit; the 5-hour window refills all day.
 function nextReset(account, now = Date.now()) {
-  const upcoming = account.windows.filter(item => Date.parse(item.resetsAt) > now);
-  const find = label => upcoming.find(item => item.label === label);
-  const soonest = items => [...items].sort((left, right) => Date.parse(left.resetsAt) - Date.parse(right.resetsAt))[0];
-  return find('1w') || find('1mo') || soonest(upcoming.filter(item => item.label !== '5h')) ||
-    (account.windows.every(item => item.label === '5h') ? soonest(upcoming) : undefined) || null;
+  return account.windows.find(item => item.label === '1w' && Date.parse(item.resetsAt) > now) || null;
 }
-// Soonest reset first; accounts without a known reset go last in their usual order.
+// Soonest reset first; accounts without a known 1w reset go last in their usual order.
 function byNextReset(accounts, now = Date.now()) {
   const at = account => { const reset = nextReset(account, now); return reset ? Date.parse(reset.resetsAt) : Infinity; };
   return accounts.map(account => [at(account), account]).sort(([left], [right]) => left === right ? 0 : left - right).map(([, account]) => account);

@@ -25,6 +25,8 @@
 .api-account-head span { color: var(--muted); font-size: 13px; }
 .api-account code { font-size: 12px; word-break: break-all; color: var(--code-fg); }
 .api-account .actions { margin: 0; gap: 8px; }
+.api-reset { color: var(--body); font-size: 13px; font-variant-numeric: tabular-nums; }
+.api-reset.urgent { justify-self: start; color: var(--warn-ink); background: var(--warn-tint); border-radius: 10px; padding: 2px 10px; font-weight: 500; }
 .api-paused { color: var(--warn-ink); font-size: 13px; }
 @media (max-width: 640px) {
   .api-table th:nth-child(3), .api-table td:nth-child(3) { display: none; }

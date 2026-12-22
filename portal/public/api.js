@@ -25,6 +25,11 @@
     return node;
   };
   const when = value => new Date(value).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+  const until = time => {
+    const minutes = Math.max(1, Math.round((time - Date.now()) / 60000)), hours = Math.floor(minutes / 60);
+    const [major, minor] = hours < 1 ? [`${minutes}m`] : hours < 24 ? [`${hours}h`, minutes % 60 && `${minutes % 60}m`] : [`${Math.floor(hours / 24)}d`, hours % 24 && `${hours % 24}h`];
+    return minor ? `${major} ${minor}` : major;
+  };
   const pauseCommand = id => `curl -s ${origin}/v1/accounts/pause \\\n  -H "Authorization: Bearer $(cat ~/.dittodub-provider-hub/device-key)" \\\n` +
     `  -H 'Content-Type: application/json' -d '{"id": "${id}", "minutes": 60}'`;
 
@@ -45,6 +50,12 @@
         head.append(element('strong', account.displayName || account.email),
           element('span', `${providers[account.provider] || account.provider}${account.displayName ? ` · ${account.email}` : ''}`));
         card.append(head);
+        const weekly = (account.windows || []).find(item => item.label === '1w'), resets = Date.parse(weekly?.resetsAt);
+        if (weekly) {
+          const left = `${weekly.remaining}% of 1w left`;
+          card.append(element('span', resets > Date.now() ? `Resets in ${until(resets)} · ${when(resets)} · ${left}` : left,
+            `api-reset${!account.pausedUntil && resets > Date.now() && resets - Date.now() <= 86400000 && weekly.remaining > 20 ? ' urgent' : ''}`));
+        } else card.append(element('span', 'No 1w limit reported', 'api-reset'));
         if (account.pausedUntil && Date.parse(account.pausedUntil) > Date.now()) {
           card.append(element('span', `Paused until ${when(account.pausedUntil)}`, 'api-paused'));
         }
@@ -65,4 +76,5 @@
     }
   }
   loadAccounts();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadAccounts(); });
 })();

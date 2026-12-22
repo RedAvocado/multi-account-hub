@@ -294,10 +294,11 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
     ].map(([code, meaning]) => `<tr><td><code>${code}</code></td><td>${meaning}</td></tr>`).join('');
     return shell('API · Multi-Account Hub', `<header class="topbar">${brand()}<div class="session"><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><a class="api-back" href="/">Back to the hub</a></div></header><main class="api-page">`
       + `<section class="api-intro"><h1>Hub API</h1><p>Read your accounts' usage and pause them from scripts and agents. Every request uses the hub key of a computer you have set up, and sees only the accounts you can use.</p></section>`
+      + `<section class="card"><h2>Your accounts</h2><p class="lead">Next weekly reset first, the same order as <code>/v1/usage</code>. Use these ids with the pause endpoint.</p><div id="api-accounts" class="api-accounts" aria-live="polite"><p class="muted">Loading your accounts…</p></div><p id="api-status" class="status" role="status"></p></section>`
       + `<section class="card"><h2>Authentication</h2><p class="lead">Send your computer's hub key as a bearer token. Setup saves it at <code>~/.dittodub-provider-hub/device-key</code>. Website sign-in does not work for the API.</p>`
       + block('api-auth', `export HUB_KEY="$(cat ~/.dittodub-provider-hub/device-key)"\ncurl -s ${base}/v1/usage -H "Authorization: Bearer $HUB_KEY"`, 'Command')
       + `<p class="note">Base URL: <code>${base}</code>. Revoking a computer revokes its key. Usage-only keys can read usage but cannot pause.</p></section>`
-      + `<section class="card"><div class="api-endpoint"><span class="api-method">GET</span><span class="api-path">/v1/usage</span></div><p class="lead">Every account you may use, with remaining quota, reset times and burn rates.</p>`
+      + `<section class="card"><div class="api-endpoint"><span class="api-method">GET</span><span class="api-path">/v1/usage</span></div><p class="lead">Every account you may use, with remaining quota, reset times and burn rates. Accounts whose <code>1w</code> limit resets soonest come first; those without a known <code>1w</code> reset come last.</p>`
       + block('api-usage', `curl -s ${base}/v1/usage \\\n  ${escapeHtml(auth)}`, 'Command')
       + `<table class="api-table"><thead><tr><th>Field in accounts[]</th><th>Meaning</th></tr></thead><tbody>${usageFields}</tbody></table></section>`
       + `<section class="card"><div class="api-endpoint"><span class="api-method post">POST</span><span class="api-path">/v1/accounts/pause</span></div><p class="lead">Pause an account for a set time so the hub stops sending it requests, or resume it early. The same rules as the website apply.</p>`
@@ -305,7 +306,6 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
       + block('api-pause', `curl -s ${base}/v1/accounts/pause \\\n  ${escapeHtml(auth)} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"id": "ACCOUNT_ID", "minutes": 120}'`, 'Command')
       + `<p class="note">Response: <code>{"id": "…", "pausedUntil": "2026-12-05T22:00:00.000Z"}</code>, with <code>pausedUntil</code> set to <code>null</code> after a resume.</p>`
       + `<table class="api-table"><thead><tr><th>Status</th><th>Meaning</th></tr></thead><tbody>${errors}</tbody></table></section>`
-      + `<section class="card"><h2>Your account ids</h2><p class="lead">Use these ids with the pause endpoint.</p><div id="api-accounts" class="api-accounts" aria-live="polite"><p class="muted">Loading your accounts…</p></div><p id="api-status" class="status" role="status"></p></section>`
       + `</main>`, '<link rel="stylesheet" href="/api.css"><script src="/api.js" defer></script>');
   }
 

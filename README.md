@@ -498,7 +498,8 @@ If a Codex account reports `token_invalidated`, sign it in again.
 
 `GET /v1/usage` on the hub address, with a member's hub API key, returns every
 account that member may use. Nobody else's accounts are included, and no
-credentials or internal file names appear.
+credentials or internal file names appear. Accounts are ordered by their next
+`1w` reset, soonest first; those without a known `1w` reset come last.
 
 ```bash
 curl -s https://hub.example.com/v1/usage -H "Authorization: Bearer $HUB_KEY"
