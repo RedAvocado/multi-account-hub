@@ -73,12 +73,14 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
   return async (id, writtenMtimeMs) => {
     // Wait until CLIProxyAPI reloads the overwritten file from disk before
     // toggling status, so PatchAuthFileStatus cannot persist stale in-memory tokens.
+    // updated_at is when the proxy last changed its copy; modtime is read from the
+    // file on disk, so it looks current before the proxy has loaded anything.
     let entry = null;
     for (let attempt = 0; attempt < 15; attempt++) {
       const list = await api('GET', 'auth-files');
       const found = Array.isArray(list?.files) ? list.files.find(file => file?.id === id) : null;
-      const loadedMtime = found?.modtime ? Date.parse(found.modtime) : NaN;
-      if (found && (!Number.isFinite(writtenMtimeMs) || (Number.isFinite(loadedMtime) && loadedMtime >= writtenMtimeMs - 1000))) {
+      const loadedAt = found?.updated_at ? Date.parse(found.updated_at) : NaN;
+      if (found && (!Number.isFinite(writtenMtimeMs) || (Number.isFinite(loadedAt) && loadedAt >= Math.floor(writtenMtimeMs)))) {
         entry = found;
         break;
       }
@@ -466,7 +468,15 @@ function createAdministration({directory, authDir, management = managementClient
         }
       } catch (_) { /* Monitoring is optional and must not block account settings. */ }
       return {version:data.version,accounts:data.accounts.filter(account=>account.owner===identity.name && !account.disabled)
-        .map(account=>({...account,needsAttention:health[crypto.createHash('sha256').update(account.id).digest('hex')]?.incident===true}))};
+        .map(account=>{
+          const check=health[crypto.createHash('sha256').update(account.id).digest('hex')];
+          if(check?.incident!==true)return {...account,needsAttention:false,checking:false};
+          // The sign-in was replaced after the monitor's last check, so its verdict
+          // is about the old one. The monitor looks at the new one within a minute.
+          let checking=false;
+          try {checking=Number.isFinite(check.fileMtime) && fs.statSync(path.join(authDir,account.id)).mtimeMs>check.fileMtime;} catch (_) {}
+          return {...account,needsAttention:!checking,checking};
+        })};
     });
   }
 
@@ -564,9 +574,10 @@ function createAdministration({directory, authDir, management = managementClient
       const id = active[0]?.id || `hub-${record.type}-${crypto.randomBytes(16).toString('hex')}.json`;
       const target = path.join(authDir,id);
       const temporary = path.join(authDir, `.hub-credential-${crypto.randomBytes(16).toString('hex')}.tmp`);
+      const savedRecord = {...record,disabled:Boolean(active.length && Object.hasOwn(readPauses().accounts, id))};
+      const replaced = active.length ? JSON.parse(fs.readFileSync(target,'utf8')) : null;
       let writtenMtimeMs;
       try {
-        const savedRecord = {...record,disabled:Boolean(active.length && Object.hasOwn(readPauses().accounts, id))};
         fs.writeFileSync(temporary,JSON.stringify(savedRecord)+'\n',{mode:0o600,flag:'wx'});
         if (active.length) fs.renameSync(temporary,target);
         else { fs.linkSync(temporary,target); fs.unlinkSync(temporary); }
@@ -576,6 +587,12 @@ function createAdministration({directory, authDir, management = managementClient
       // but leaves stale refresh-time "invalid grant (retrying)" flags stuck until toggled.
       if (active.length && typeof resetAuthState === 'function') {
         try { await resetAuthState(id, writtenMtimeMs); } catch (_) { /* Best-effort runtime reset. */ }
+        // If the proxy still saved its old copy over the new sign-in, put the new one back.
+        const saved = JSON.parse(fs.readFileSync(target,'utf8'));
+        if (saved.refresh_token === replaced.refresh_token && saved.refresh_token !== record.refresh_token) {
+          try { fs.writeFileSync(temporary,JSON.stringify(savedRecord)+'\n',{mode:0o600,flag:'wx'}); fs.renameSync(temporary,target); }
+          finally { fs.rmSync(temporary,{force:true}); }
+        }
       }
       if (!active.length) { policies.accounts[id] = {owner:identity.name,visibility:'personal'}; writePolicies(policies); }
       try { await changeVisibility(identity,id,visibility); }

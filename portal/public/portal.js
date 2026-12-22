@@ -2,6 +2,44 @@
 
 const PROVIDER_NAMES = {codex: 'Codex', claude: 'Claude', antigravity: 'Gemini', xai: 'Grok'};
 const providerName = id => PROVIDER_NAMES[id] || id;
+// Brand marks from Simple Icons (24×24). Codex uses the OpenAI mark.
+const PROVIDER_MARKS = {
+  codex: 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z',
+  claude: 'm4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z',
+  antigravity: 'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81',
+};
+function providerLogo(id) {
+  const box = document.createElement('span');
+  box.className = `provider-logo ${Object.hasOwn(PROVIDER_NAMES, id) ? id : 'other'}`;
+  box.title = providerName(id);
+  box.setAttribute('role', 'img'); box.setAttribute('aria-label', providerName(id));
+  if (!Object.hasOwn(PROVIDER_MARKS, id)) { box.textContent = providerName(id).slice(0, 1).toUpperCase(); return box; }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), mark = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+  mark.setAttribute('d', PROVIDER_MARKS[id]); svg.append(mark); box.append(svg);
+  return box;
+}
+// The reset that matters for planning is the long one (weekly or monthly). The
+// 5-hour window refills all day, so it only counts when it is all there is.
+function nextReset(account, now = Date.now()) {
+  const upcoming = account.windows.filter(item => Date.parse(item.resetsAt) > now);
+  const find = label => upcoming.find(item => item.label === label);
+  const soonest = items => [...items].sort((left, right) => Date.parse(left.resetsAt) - Date.parse(right.resetsAt))[0];
+  return find('1w') || find('1mo') || soonest(upcoming.filter(item => item.label !== '5h')) ||
+    (account.windows.every(item => item.label === '5h') ? soonest(upcoming) : undefined) || null;
+}
+// Soonest reset first; accounts without a known reset go last in their usual order.
+function byNextReset(accounts, now = Date.now()) {
+  const at = account => { const reset = nextReset(account, now); return reset ? Date.parse(reset.resetsAt) : Infinity; };
+  return accounts.map(account => [at(account), account]).sort(([left], [right]) => left === right ? 0 : left - right).map(([, account]) => account);
+}
+function timeUntil(value, now = Date.now()) {
+  const minutes = Math.max(1, Math.round((Date.parse(value) - now) / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const [major, minor] = hours < 24 ? [`${hours}h`, minutes % 60 && `${minutes % 60}m`] : [`${Math.floor(hours / 24)}d`, hours % 24 && `${hours % 24}h`];
+  return minor ? `${major} ${minor}` : major;
+}
 const csrf = document.querySelector('meta[name="hub-csrf"]').content;
 async function post(path, body) {
   const headers = {'X-Hub-CSRF': csrf};
@@ -442,7 +480,8 @@ if (usageList && refreshUsage) {
     const card = element('article', undefined, 'usage-card');
     const identity = element('div', undefined, 'usage-identity');
     const accountTitle = element('h4', account.displayName || account.email); accountTitle.title = account.email;
-    identity.append(accountTitle);
+    const title = element('div', undefined, 'provider-title');
+    title.append(providerLogo(account.provider), accountTitle); identity.append(title);
     if (account.displayName && account.email !== account.displayName && accounts.some(other => other !== account && other.displayName === account.displayName)) identity.append(element('p', account.email, 'usage-email'));
     const details = element('div', undefined, 'usage-details');
     if (account.plan) details.append(element('span', account.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
@@ -463,6 +502,14 @@ if (usageList && refreshUsage) {
     const defaultOrganization = `${account.email}'s organization`;
     if (account.organization && account.organization.toLowerCase() !== defaultOrganization.toLowerCase()) details.append(element('span', account.organization));
     identity.append(details);
+    const reset = nextReset(account);
+    if (reset) {
+      // Quota left at the reset is lost, so flag a lot of it going unused within a day.
+      const urgent = !account.pausedUntil && reset.remaining > 20 && Date.parse(reset.resetsAt) - Date.now() <= 86400000;
+      const note = element('p', `${basisNames[reset.label] || reset.label} resets in ${timeUntil(reset.resetsAt)}${urgent ? ` · ${reset.remaining}% unused` : ''}`, `next-reset${urgent ? ' urgent' : ''}`);
+      note.title = `Resets ${date(reset.resetsAt)}`;
+      identity.append(note);
+    }
     card.append(identity);
     const metrics = element('div', undefined, 'usage-metrics');
     for (const item of account.windows) {
@@ -505,6 +552,88 @@ if (usageList && refreshUsage) {
     card.append(rates);
     return card;
   }
+  const SORT_KEY = 'hub-usage-sort';
+  let usageData = null, usageSort = 'reset';
+  try { if (localStorage.getItem(SORT_KEY) === 'provider') usageSort = 'provider'; } catch (_) { /* Storage may be blocked. */ }
+  const sortControl = element('div', undefined, 'usage-sort');
+  const sortChoices = element('div', undefined, 'board-periods'); sortChoices.setAttribute('role', 'group'); sortChoices.setAttribute('aria-label', 'Order accounts by');
+  for (const [value, label] of [['reset', 'Next reset'], ['provider', 'By provider']]) {
+    const choice = element('button', label); choice.type = 'button'; choice.dataset.sort = value;
+    choice.addEventListener('click', () => {
+      usageSort = value;
+      try { localStorage.setItem(SORT_KEY, value); } catch (_) { /* The choice lasts until the page closes. */ }
+      if (usageData) renderUsage(usageData);
+    });
+    sortChoices.append(choice);
+  }
+  sortControl.append(element('h3', 'Accounts'), sortChoices); sortControl.hidden = true;
+  usageList.before(sortControl);
+  const accountColumns = basis => {
+    const columns = element('div', undefined, 'account-columns');
+    columns.append(element('span', 'Account · ↻ renewal'), element('span', 'Remaining quota'), element('span', `${basisNames[basis] || 'Quota'} burn · 10 min / hour / day`));
+    return columns;
+  };
+  function renderUsage(data) {
+    usageList.replaceChildren(); sortControl.hidden = false;
+    for (const choice of sortChoices.children) choice.setAttribute('aria-pressed', String(choice.dataset.sort === usageSort));
+    const providers = [['codex', 'Codex'], ['claude', 'Claude']];
+    for (const provider of [...new Set(data.accounts.map(account => account.provider))]) {
+      if (!providers.some(([id]) => id === provider)) providers.push([provider, providerName(provider)]);
+    }
+    if (usageSort === 'reset') renderByReset(data.accounts, providers); else renderByProvider(data.accounts, providers);
+  }
+  // One list across providers, then each provider's totals.
+  function renderByReset(all, providers) {
+    if (!all.length) { usageList.append(element('p', 'No accounts available yet.', 'provider-empty')); return; }
+    const facts = new Map(providers.map(([id]) => [id, providerFacts(all.filter(account => account.provider === id))]));
+    const bases = new Set(all.map(account => account.burnRates?.basis).filter(Boolean));
+    const basis = bases.size === 1 ? [...bases][0] : null;
+    const list = element('section', undefined, 'provider-usage');
+    list.append(accountColumns(basis));
+    // Facts shared by a whole provider are repeated per card: its section is not shown here.
+    for (const account of byNextReset(all)) list.append(accountCard(account, all.filter(other => other.provider === account.provider),
+      {resetTimes: new Map(), latest: facts.get(account.provider).latest, basis, extraOff: false, creditState: null, minimum: null}));
+    usageList.append(list);
+    const totals = element('section', undefined, 'provider-usage');
+    totals.append(element('h3', 'Totals by provider', 'provider-totals-heading'));
+    for (const [id, name] of providers) {
+      const accounts = all.filter(account => account.provider === id);
+      const overall = overallSummary(accounts), credits = creditSummary(accounts);
+      if (!overall && !credits) continue;
+      const heading = element('div', undefined, 'provider-heading');
+      heading.append(providerLogo(id), element('h4', name), element('span', String(accounts.length), 'provider-count'));
+      totals.append(heading);
+      if (overall) totals.append(overall);
+      if (credits) totals.append(credits);
+    }
+    if (totals.children.length > 1) usageList.append(totals);
+  }
+  function renderByProvider(all, providers) {
+    for (const [id, name] of providers) {
+      const accounts = all.filter(account => account.provider === id);
+      const section = element('section', undefined, 'provider-usage');
+      const heading = element('div', undefined, 'provider-heading');
+      heading.append(providerLogo(id), element('h3', name), element('span', String(accounts.length), 'provider-count'));
+      const shared = providerFacts(accounts);
+      if (shared.latest) heading.append(element('span', `Updated ${date(shared.latest)}`, 'provider-updated'));
+      section.append(heading);
+      const overall = overallSummary(accounts);
+      if (overall) section.append(overall);
+      const summary = creditSummary(accounts);
+      if (summary) section.append(summary);
+      if (!accounts.length) section.append(element('p', `No ${name} accounts available yet.`, 'provider-empty'));
+      else {
+        const notes = [...shared.resetTimes].map(([label, time]) => `${label} resets ${time}`);
+        if (shared.extraOff) notes.push('Extra usage off · no credits');
+        if (shared.creditState) notes.push(shared.creditState);
+        if (shared.minimum) notes.push(`Google minimum: ${number(shared.minimum)} credits`);
+        if (notes.length) section.append(element('p', notes.join(' · '), 'provider-notes'));
+        section.append(accountColumns(shared.basis));
+        for (const account of byNextReset(accounts)) section.append(accountCard(account, accounts, shared));
+      }
+      usageList.append(section);
+    }
+  }
   async function loadUsage(refresh = false) {
     if (refreshUsage.disabled) return;
     refreshUsage.disabled = true;
@@ -513,36 +642,7 @@ if (usageList && refreshUsage) {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Usage is temporarily unavailable.');
       renderPeople(data.people);
-      usageList.replaceChildren();
-      const providers = [['codex', 'Codex'], ['claude', 'Claude']];
-      for (const provider of [...new Set(data.accounts.map(account => account.provider))]) {
-        if (!providers.some(([id]) => id === provider)) providers.push([provider, providerName(provider)]);
-      }
-      for (const [id, name] of providers) {
-        const accounts = data.accounts.filter(account => account.provider === id);
-        const section = element('section', undefined, 'provider-usage');
-        const heading = element('div', undefined, 'provider-heading');
-        heading.append(element('h3', name), element('span', String(accounts.length), 'provider-count'));
-        const shared = providerFacts(accounts);
-        if (shared.latest) heading.append(element('span', `Updated ${date(shared.latest)}`, 'provider-updated'));
-        section.append(heading);
-        const overall = overallSummary(accounts);
-        if (overall) section.append(overall);
-        const summary = creditSummary(accounts);
-        if (summary) section.append(summary);
-        if (!accounts.length) section.append(element('p', `No ${name} accounts available yet.`, 'provider-empty'));
-        else {
-          const notes = [...shared.resetTimes].map(([label, time]) => `${label} resets ${time}`);
-          if (shared.extraOff) notes.push('Extra usage off · no credits');
-          if (shared.creditState) notes.push(shared.creditState);
-          if (shared.minimum) notes.push(`Google minimum: ${number(shared.minimum)} credits`);
-          if (notes.length) section.append(element('p', notes.join(' · '), 'provider-notes'));
-          const columns = element('div', undefined, 'account-columns');
-          columns.append(element('span', 'Account · ↻ renewal'), element('span', 'Remaining quota'), element('span', `${basisNames[shared.basis] || 'Quota'} burn · 10 min / hour / day`)); section.append(columns);
-          for (const account of accounts) section.append(accountCard(account, accounts, shared));
-        }
-        usageList.append(section);
-      }
+      usageData = data; renderUsage(data);
     } catch (error) { usageList.replaceChildren(element('p', error.message, 'error')); }
     finally { refreshUsage.disabled = false; }
   }
@@ -657,18 +757,29 @@ const ownedAccounts = document.querySelector('#owned-accounts');
 if (ownedAccounts) {
   const ownedStatus = document.querySelector('#owned-status');
   const element = (tag,text,className) => {const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(className)n.className=className;return n;};
-  async function loadOwned() {
+  let ownedShown='',ownedRequest=0,ownedTimer;
+  // background: a periodic refresh. It leaves the list alone when nothing changed
+  // or while someone is filling in a field, so it never interrupts them.
+  async function loadOwned(background=false) {
+    const request=++ownedRequest;
     const response=await fetch('/portal/accounts/mine',{credentials:'same-origin',cache:'no-store'});const data=await response.json();
+    if(request!==ownedRequest)return;
     if(!response.ok)throw new Error(data.error || 'Account settings are unavailable.');
+    scheduleOwned(data.accounts.some(account=>account.needsAttention||account.checking)?5000:30000);
+    const shown=JSON.stringify(data);
+    if(background && (shown===ownedShown || (ownedAccounts.contains(document.activeElement) && document.activeElement.matches('input,select,textarea'))))return;
+    ownedShown=shown;
     ownedAccounts.replaceChildren();
     if(!data.accounts.length)ownedAccounts.append(element('p','You have not connected an account yet.','note'));
     for(const account of data.accounts) {
       const row=element('section',undefined,'owned-card');const details=element('div');
       const provider=providerName(account.provider);
-      details.append(element('strong',`${provider} · ${account.displayName || account.email}`));
+      const title=element('div',undefined,'provider-title');
+      title.append(providerLogo(account.provider),element('strong',`${provider} · ${account.displayName || account.email}`));details.append(title);
       if(account.displayName)details.append(element('p',account.email,'note'));
       details.append(element('p',account.visibility==='team'?'Shared with team':account.visibility==='personal'?'Personal · only you':'Custom team access','note'));
       if(account.needsAttention)details.append(element('p','Authentication needs attention. Reconnect this account to restore access.','error'));
+      else if(account.checking)details.append(element('p','Reconnected. Checking the new sign-in…','note'));
       details.append(pauseControls(account,ownedStatus));
       const controls=element('div',undefined,'member-actions');
       if(reconnectProviderAccount && Object.hasOwn(PROVIDER_NAMES, account.provider)) {
@@ -691,8 +802,15 @@ if (ownedAccounts) {
       row.append(details,controls);ownedAccounts.append(row);
     }
   }
-  const reloadOwned=()=>loadOwned().catch(error=>{ownedAccounts.replaceChildren(element('p',error.message,'error'));});
-  document.addEventListener('hub:accounts-changed',reloadOwned);reloadOwned();
+  function scheduleOwned(delay) {clearTimeout(ownedTimer);ownedTimer=setTimeout(refreshOwned,delay);}
+  function refreshOwned() {
+    if(document.hidden)return scheduleOwned(30000);
+    loadOwned(true).catch(()=>scheduleOwned(30000)); // Keep the last list through a brief outage.
+  }
+  const reloadOwned=()=>loadOwned().catch(error=>{ownedShown='';ownedAccounts.replaceChildren(element('p',error.message,'error'));scheduleOwned(30000);});
+  document.addEventListener('hub:accounts-changed',reloadOwned);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOwned();});
+  reloadOwned();
 }
 
 const deviceList=document.querySelector('#devices-list');
@@ -844,7 +962,7 @@ if (adminList) {
       checkbox.disabled = !checkbox.checked && !everyone && (account.disabled || account.visibility === 'unmanaged');
       const note = (account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review'
         : holders > 0 && holders < members.length ? ` — used by ${holders} of ${members.length}` : '') + pausedNote(account);
-      label.append(checkbox, element('span', accountLabel(account) + note));
+      label.append(checkbox, providerLogo(account.provider), element('span', accountLabel(account) + note));
       syncForm.append(label);
     }
     if (!shared.length) syncForm.append(element('p', 'No shared accounts are connected.'));
@@ -872,7 +990,9 @@ if (adminList) {
         element('p', 'A paused account is not used by anyone until the time you choose. Resume it here at any time.', 'note'));
       for (const account of pausable) {
         const row = element('div', undefined, 'pause-row');
-        row.append(element('p', accountLabel(account), 'account'), pauseControls(account, adminStatus));
+        const title = element('div', undefined, 'provider-title');
+        title.append(providerLogo(account.provider), element('p', accountLabel(account), 'account'));
+        row.append(title, pauseControls(account, adminStatus));
         pauseCard.append(row);
       }
       adminList.append(pauseCard);
@@ -897,7 +1017,7 @@ if (adminList) {
         checkbox.disabled = !user.editable || ownerPersonal || (!checkbox.checked && (restricted || account.disabled || account.visibility === 'unmanaged'));
         const accountText = accountLabel(account);
         const note = (restricted ? ` — personal to ${account.owner || 'its owner'}` : account.disabled ? ' — previous sign-in, unavailable' : account.visibility === 'unmanaged' ? ' — ownership needs review' : '') + pausedNote(account);
-        label.append(checkbox, element('span', accountText + note));
+        label.append(checkbox, providerLogo(account.provider), element('span', accountText + note));
         picker.append(label);
       }
       if (!data.accounts.length) picker.append(element('p', 'No provider accounts are connected.'));

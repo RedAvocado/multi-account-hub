@@ -35,6 +35,14 @@ test('personal ownership, sharing, duplicate claims, and reauthentication stay i
     fs.writeFileSync(path.join(directory,'monitor-state.json'),JSON.stringify({version:1,accounts:{
       [crypto.createHash('sha256').update(created.id).digest('hex')]:{incident:true}}}));
     assert.equal((await admin.mine(jordan)).accounts[0].needsAttention,true);
+    // A warning about the previous sign-in is not shown for its replacement.
+    const mtime=fs.statSync(path.join(authDir,created.id)).mtimeMs;
+    for (const [fileMtime,needsAttention] of [[mtime,true],[mtime-1000,false]]) {
+      fs.writeFileSync(path.join(directory,'monitor-state.json'),JSON.stringify({version:1,accounts:{
+        [crypto.createHash('sha256').update(created.id).digest('hex')]:{incident:true,fileMtime}}}));
+      const [account]=(await admin.mine(jordan)).accounts;
+      assert.deepEqual([account.needsAttention,account.checking],[needsAttention,!needsAttention]);
+    }
     assert.deepEqual((await admin.mine(riley)).accounts.map(account=>account.id),['riley.json']);
     assert.equal((await admin.mine(riley)).accounts[0].needsAttention,false);
     s=await admin.snapshot();
@@ -155,9 +163,11 @@ test('reconnecting an existing account waits for file reload and clears stale in
       process.nextTick(()=>{
         if(options.method==='GET') {
           getCount++;
-          const modtime=new Date(getCount===1?writtenAt-60000:writtenAt+500).toISOString();
+          // The proxy stats the file for modtime, so only updated_at shows what it has loaded.
+          const modtime=new Date(writtenAt).toISOString();
+          const updated_at=new Date(getCount===1?writtenAt-500:writtenAt+50).toISOString();
           res.emit('data',Buffer.from(JSON.stringify({files:[{
-            id:'claude-team.json',disabled:false,unavailable:true,status_message:'invalid grant (retrying)',modtime,
+            id:'claude-team.json',disabled:false,unavailable:true,status_message:'invalid grant (retrying)',modtime,updated_at,
           }]})));
         } else {
           res.emit('data',Buffer.from(JSON.stringify({status:'ok',disabled:body.disabled})));
@@ -175,5 +185,31 @@ test('reconnecting an existing account waits for file reload and clears stale in
       {method:'PATCH',path:'/v0/management/auth-files/status',body:{name:'claude-team.json',disabled:true}},
       {method:'PATCH',path:'/v0/management/auth-files/status',body:{name:'claude-team.json',disabled:false}},
     ]);
+  } finally {fs.rmSync(directory,{recursive:true,force:true});}
+});
+
+test('a reconnect restores the new sign-in when the proxy saves its old copy over it', async () => {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'hub-reconnect-clobber-'));
+  const authDir=path.join(directory,'auth');fs.mkdirSync(authDir);
+  const old={type:'claude',email:'riley@example.com',account_uuid:'riley-user',organization_uuid:'riley-org',access_token:'old',refresh_token:'old-refresh'};
+  const target=path.join(authDir,'riley.json');
+  fs.writeFileSync(target,JSON.stringify(old),{mode:0o600});
+  fs.writeFileSync(path.join(directory,'account-ownership.json'),JSON.stringify({version:1,accounts:{'riley.json':{owner:'riley',visibility:'personal'}}}));
+  fs.writeFileSync(path.join(directory,'gateway-users.json'),JSON.stringify({users:[{name:'riley',email:'riley@example.org',enabled:true,role:'admin'}]}));
+  let config={enabled:true,users:[{name:'riley',primary:['id=riley.json'],access:[],'api-keys':['synthetic']}]};
+  const management=async (method,body)=>{if(method==='PATCH')config={...config,...structuredClone(body)};return structuredClone(config);};
+  let onReset;
+  const admin=createAdministration({directory,authDir,management,resetAuthState:async()=>onReset()});
+  const riley={name:'riley',email:'riley@example.org'};
+  const read=()=>JSON.parse(fs.readFileSync(target,'utf8'));
+  try {
+    onReset=()=>fs.writeFileSync(target,JSON.stringify(old));
+    await admin.claimAccount(riley,{...old,access_token:'new',refresh_token:'new-refresh'},'personal');
+    assert.equal(read().refresh_token,'new-refresh');
+    // A token the proxy has already renewed again is newer than ours and must stay.
+    onReset=()=>fs.writeFileSync(target,JSON.stringify({...old,access_token:'renewed',refresh_token:'renewed-refresh'}));
+    await admin.claimAccount(riley,{...old,access_token:'newer',refresh_token:'newer-refresh'},'personal');
+    assert.equal(read().refresh_token,'renewed-refresh');
+    assert.deepEqual(fs.readdirSync(authDir),['riley.json']);
   } finally {fs.rmSync(directory,{recursive:true,force:true});}
 });

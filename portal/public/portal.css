@@ -245,6 +245,22 @@ button.mcp-preview:hover { color: var(--blue-hover); background: var(--blue-tint
 @media (prefers-reduced-motion: reduce) { .usage-medal::after { animation: none; } }
 .provider-heading { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
 .provider-heading h3 { margin: 0; font-size: 18px; }
+/* Provider marks: brand color on a neutral tile, so accounts are told apart at a glance */
+.provider-logo { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--fill-strong); color: var(--text); font-size: 13px; font-weight: 600; }
+.provider-logo svg { width: 17px; height: 17px; fill: currentColor; }
+.provider-logo.claude { color: #d97757; background: rgba(217, 119, 87, .13); }
+.provider-logo.antigravity { color: #4285f4; background: rgba(66, 133, 244, .12); }
+label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .provider-logo svg { width: 14px; height: 14px; }
+.provider-title p { margin: 0; }
+.provider-title { display: flex; align-items: center; gap: 10px; min-width: 0; margin-bottom: 8px; }
+.provider-title h4 { margin: 0; min-width: 0; }
+.owned-card .provider-title { margin-bottom: 4px; overflow-wrap: anywhere; }
+.usage-sort { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 0 0 10px; }
+.usage-sort h3, .provider-heading h4 { margin: 0; font-size: 17px; }
+.provider-heading h4 { font-size: 15px; }
+.provider-totals-heading { margin: 0 0 12px; font-size: 17px; }
+.next-reset { margin: 10px 0 0; font-size: 12.5px; color: var(--body); font-variant-numeric: tabular-nums; }
+.next-reset.urgent { display: inline-block; color: var(--warn-ink); background: var(--warn-tint); border-radius: 10px; padding: 2px 10px; font-weight: 500; }
 .provider-updated { margin-left: auto; font-size: 11.5px; color: var(--muted); }
 .account-columns { display: grid; grid-template-columns: minmax(120px, .7fr) minmax(230px, 1.3fr) 216px; gap: 16px; padding: 6px 18px;
   color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; }
