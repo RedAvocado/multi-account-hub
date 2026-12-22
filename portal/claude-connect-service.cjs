@@ -67,7 +67,7 @@ function createClaudeConnect({admin, authDir, management = managementClient(auth
       const result = await management('GET','anthropic-auth-url');
       if (flows.get(identity.id) !== flow) throw new Error('sign-in cancelled');
       const url = new URL(result.url);
-      if (result.status !== 'ok' || !/^[a-f0-9]{32}$/.test(result.state || '') ||
+      if (result.status !== 'ok' || !/^[A-Za-z0-9_-]{16,128}$/.test(result.state || '') ||
           url.origin !== 'https://claude.ai' || url.pathname !== '/oauth/authorize' ||
           url.searchParams.get('state') !== result.state || url.searchParams.get('redirect_uri') !== 'http://localhost:54545/callback' ||
           url.searchParams.get('code_challenge_method') !== 'S256') throw new Error('invalid authorization URL');

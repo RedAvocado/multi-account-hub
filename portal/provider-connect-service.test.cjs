@@ -19,7 +19,7 @@ test('provider logins are isolated per person and hand the verified staged crede
     const stage=path.dirname(args[args.indexOf('-config')+1]);
     children.push({process,stage,args});
     setImmediate(()=>{
-      if(args.includes('-claude-login')) process.stdout.write('https://claude.ai/oauth/authorize?state='+('a'.repeat(32))+'&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge_method=S256\n');
+      if(args.includes('-claude-login')) process.stdout.write('https://claude.ai/oauth/authorize?state='+('aZ0_-'.repeat(8)+'abc')+'&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge_method=S256\n');
       else process.stdout.write('Codex device code: ABCD-12345\n');
     });
     return process;
@@ -33,7 +33,7 @@ test('provider logins are isolated per person and hand the verified staged crede
     assert.notEqual(children[0].stage,children[1].stage);
     assert.equal((await connect.status({...riley,id:'other-session'})).status,'idle');
     await assert.rejects(connect.submit(riley,{callback:'http://localhost:54545/callback?state=wrong&code=abc'}),e=>e.status===400);
-    await connect.submit(riley,{callback:`localhost:54545/callback?state=${'a'.repeat(32)}&code=abc`});
+    await connect.submit(riley,{callback:`localhost:54545/callback?state=${'aZ0_-'.repeat(8)+'abc'}&code=abc`});
     const c=children.find(x=>x.args.includes('-claude-login'));
     fs.writeFileSync(path.join(c.stage,'auth','one.json'),JSON.stringify({type:'claude',email:'riley@example.com',access_token:'test',refresh_token:'test'}));
     c.process.exitCode=0;c.process.emit('close',0);
@@ -62,7 +62,7 @@ test('Gemini and Grok sign-ins use the Google callback and xAI device flows',asy
       if(args.includes('-antigravity-login')) {
         const port=args[args.indexOf('-oauth-callback-port')+1];
         process.stdout.write('Visit the following URL to continue authentication:\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&redirect_uri='+
-          encodeURIComponent(`http://localhost:${port}/oauth-callback`)+'&state='+('b'.repeat(32))+'\n');
+          encodeURIComponent(`http://localhost:${port}/oauth-callback`)+'&state='+('bZ0_-'.repeat(8)+'abc')+'\n');
       } else process.stdout.write('\nTo authenticate, please visit:\nhttps://accounts.x.ai/oauth2/device?user_code=WXYZ-9876\n\nThen enter this code: WXYZ-9876\n\n');
     });
     return process;
@@ -78,10 +78,10 @@ test('Gemini and Grok sign-ins use the Google callback and xAI device flows',asy
     await assert.rejects(connect.submit(jordan,{callback:'http://localhost:1/oauth-callback?state=x&code=y'}),e=>e.status===409);
     const g=children.find(x=>x.args.includes('-antigravity-login'));
     const port=g.args[g.args.indexOf('-oauth-callback-port')+1];
-    await assert.rejects(connect.submit(riley,{callback:`http://localhost:54545/callback?state=${'b'.repeat(32)}&code=abc`}),e=>e.status===400);
+    await assert.rejects(connect.submit(riley,{callback:`http://localhost:54545/callback?state=${'bZ0_-'.repeat(8)+'abc'}&code=abc`}),e=>e.status===400);
     await assert.rejects(connect.submit(riley,{callback:`http://localhost:${port}/oauth-callback?state=wrong&code=abc`}),e=>e.status===400);
     let written='';g.process.stdin.on('data',chunk=>{written+=chunk;});
-    await connect.submit(riley,{callback:`localhost:${port}/oauth-callback?state=${'b'.repeat(32)}&code=abc&scope=email`});
+    await connect.submit(riley,{callback:`localhost:${port}/oauth-callback?state=${'bZ0_-'.repeat(8)+'abc'}&code=abc&scope=email`});
     assert.match(written,new RegExp(`^http://localhost:${port}/oauth-callback\\?`));
     fs.writeFileSync(path.join(g.stage,'auth','one.json'),JSON.stringify({type:'antigravity',email:'riley@example.com',access_token:'test',refresh_token:'test'}));
     g.process.exitCode=0;g.process.emit('close',0);

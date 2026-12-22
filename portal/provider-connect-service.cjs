@@ -100,7 +100,7 @@ function createProviderConnect({directory,admin,helper=path.join(directory,'clip
             if (match) {
               try {
                 const url=new URL(match[0]);const state=url.searchParams.get('state');
-                if (!/^[a-f0-9]{32}$/.test(state||'') || url.searchParams.get('redirect_uri')!=='http://localhost:54545/callback' || url.searchParams.get('code_challenge_method')!=='S256') throw new Error('invalid URL');
+                if (!/^[A-Za-z0-9_-]{16,128}$/.test(state||'') || url.searchParams.get('redirect_uri')!=='http://localhost:54545/callback' || url.searchParams.get('code_challenge_method')!=='S256') throw new Error('invalid URL');
                 flow.state=state;finish(null,{url:url.href});
               } catch (_) {finish(new Error('invalid URL'));}
             }
