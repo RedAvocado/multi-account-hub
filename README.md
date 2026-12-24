@@ -457,7 +457,7 @@ that app can use, newest first:
 | --- | --- | --- |
 | Codex | `GET /v1/models?client_version=...` | On by default in recent versions. |
 | Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. |
-| Antigravity | `GET /v1beta/models` | `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`, set by setup. Each thinking level is its own entry. |
+| Antigravity | `GET /v1beta/models` | `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`, set by setup. Levels of one model are grouped into its Thinking Level option. |
 
 Codex silently ignores a list over 1 MiB, so the oldest GPT models are left out
 once the list passes 950,000 bytes. Computers connected before December 24,
