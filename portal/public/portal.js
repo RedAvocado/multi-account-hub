@@ -1481,7 +1481,13 @@ finish().catch(() => {
 });
 ${fence}
 
-Changing a HUB provider's settings makes T3 stop conversations running on that provider. If this setup is itself running in a HUB conversation, or other HUB conversations are active, tell the person first, run the command below in the background with nohup and its output saved to a private log, and read that log after resuming instead of starting over.
+Changing a HUB provider's settings makes T3 stop conversations running on that provider. If this computer is already connected and this setup is itself running in a HUB conversation, or other HUB conversations are active, use this instead of the adapter command:
+
+${fence}sh
+bash "$setup_dir/setup-provider-hub.sh" --update
+${fence}
+
+It returns immediately, waits for running HUB conversations to finish, applies the update by itself, retries on problems, and shows a notification when done. Progress is in ~/.dittodub-provider-hub/update.log. Do not wait for it when it says it is waiting for running conversations: finish your work and end normally, and it completes right after.
 
 Run it with non-secret paths:
 
@@ -1648,7 +1654,7 @@ Never edit the TCC database, use tccutil to grant access, or otherwise bypass ma
 - HUB Gemini needs attention: check in T3 Settings > Providers that the Antigravity CLI is installed (install it there if not), then rerun setup. Keep its sign-in method as Gemini API key and its GOOGLE_GEMINI_BASE_URL pointing at this hub. Never switch it to Google account sign-in or enter another API key: that bypasses the hub.
 - One HUB entry is disabled: enable that requested HUB instance while preserving unrelated provider preferences. Rerun registration and verify its ready state.
 - Provider is ready but a new turn fails: read the test turn's actual error. Check its selected HUB instance, model access, binary, routing, and fresh-process state. Retry only after addressing the cause.
-- A new hub model is missing from one HUB provider: rerun the section 5 registration once (it can stop running HUB conversations; see the note there), which switches HUB Claude and HUB Gemini to the hub's live lists, then start a new conversation. HUB Claude shows a brand-new model from its second start. If it is still missing, update that provider's CLI (Codex, Claude Code, or Antigravity), because an old version can hide newer models.
+- A new hub model is missing from one HUB provider: run setup-provider-hub.sh --update once (section 5), which switches HUB Claude and HUB Gemini to the hub's live lists, then start a new conversation. HUB Claude shows a brand-new model from its second start. If it is still missing, update that provider's CLI (Codex, Claude Code, or Antigravity), because an old version can hide newer models.
 - Provider models are missing: read the live /v1/models catalog through the helper's existing authenticated connection and sync it. Preserve custom entries and model preferences.
 - An MCP server, skill, or plugin works in personal Claude or Codex but not in the HUB provider: check that the HUB path links to the personal path, that the plugin is enabled in the shared settings.json, and, for Claude servers added with claude mcp add, that HUB Claude's .claude.json has the entry (section 6). Start a fresh conversation; running provider processes do not reload MCP configuration.
 - Usage is empty or temporarily returns 503: verify the enabled HUB usage source and saved authorization. Retry bounded read-only refreshes with backoff. Confirm unavailable account telemetry honestly; do not invent limits or alter inference credentials.

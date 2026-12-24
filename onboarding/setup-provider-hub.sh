@@ -3,13 +3,16 @@
 # address when it serves this script.
 #   bash setup.sh          paste a one-time setup code from the hub website
 #   bash setup.sh --key    paste a device key from `hub-admin.py add-device`
+#   bash setup.sh --update update a connected computer by itself, without
+#                          interrupting running HUB conversations
 set -euo pipefail
 umask 077
 mode=code
 case "${1:-}" in
   '') ;;
   --key) mode=key ;;
-  *) printf 'Usage: bash setup.sh [--key]\n' >&2; exit 2 ;;
+  --update) mode=update ;;
+  *) printf 'Usage: bash setup.sh [--key|--update]\n' >&2; exit 2 ;;
 esac
 
 # Fetch and check the T3 integration before consuming a setup code/key.
@@ -17,6 +20,10 @@ usage_setup_dir="$(mktemp -d)"
 trap 'rm -rf "$usage_setup_dir"' EXIT
 curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
   __HUB_ORIGIN__/setup-hub-usage.cjs -o "$usage_setup_dir/setup.cjs"
+if [ "$mode" = update ]; then
+  node "$usage_setup_dir/setup.cjs" --update
+  exit 0
+fi
 node "$usage_setup_dir/setup.cjs" --check
 configure_usage() {
   if ! node "$usage_setup_dir/setup.cjs" --codex-home "$HOME/.dittodub-provider-hub/codex"; then

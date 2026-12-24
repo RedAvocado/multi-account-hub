@@ -7,13 +7,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const {execFileSync} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
 // The hub fills in its own addresses when it serves this script.
 const HUB_ORIGINS = ['__HUB_ORIGIN__', /* __HUB_ALTERNATE_ORIGINS__ */];
 const ORIGIN = HUB_ORIGINS[0];
 // Claude Code lists the hub's models itself when this is on.
 const CLAUDE_DISCOVERY = 'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY';
 class SetupError extends Error {}
+class BusyError extends SetupError {}
 
 function option(args, name) {
   const i = args.indexOf(name);
@@ -516,6 +517,13 @@ async function syncProviders(client, options) {
   // Plan both providers before writing anything, including collision checks.
   const plan = providerPlan(before.settings, {...options, catalog: before.providers,
     codexBinary: findCodexBinary(before.settings, options.home)});
+  // Changing a provider makes T3 stop the conversations running on it. Check
+  // all of them before the first change, so an update is never left half done.
+  if (options.waitForIdle) {
+    const changing = plan.filter(item => item.changed && !item.created).map(item => item.id);
+    const busy = changing.length ? await client.busyProviders() : new Set();
+    if (changing.some(id => busy.has(id))) throw new BusyError('Waiting for running HUB conversations to finish. The update then completes by itself.');
+  }
   for (const item of plan.filter(item => item.changed)) {
     // Re-read settings so a change made in T3 while discovery ran is retained.
     const current = (await client.request('server.getConfig')).settings;
@@ -585,6 +593,10 @@ async function connect(origin, token) {
     let message;
     try { message = JSON.parse(event.data); } catch (_) { return; }
     const item = pending.get(message.requestId);
+    if (item?.first && message._tag === 'Chunk') {
+      pending.delete(message.requestId); clearTimeout(item.timer); item.resolve(message.values);
+      return;
+    }
     if (!item || message._tag !== 'Exit') return;
     pending.delete(message.requestId); clearTimeout(item.timer);
     if (message.exit?._tag === 'Success') item.resolve(message.exit.value);
@@ -594,12 +606,23 @@ async function connect(origin, token) {
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new SetupError('T3 connection closed.')); }
     pending.clear();
   });
-  return {close: () => ws.close(), request: (tag, payload = {}) => new Promise((resolve, reject) => {
+  const send = (tag, payload, first) => new Promise((resolve, reject) => {
     const requestId = String(++id);
     const timer = setTimeout(() => { pending.delete(requestId); reject(new SetupError('T3 settings request timed out.')); }, tag === 'server.refreshProviders' ? 120000 : 30000);
-    pending.set(requestId, {resolve, reject, timer});
+    pending.set(requestId, {resolve, reject, timer, first});
     ws.send(JSON.stringify({_tag: 'Request', id: requestId, tag, payload, headers: []}));
-  })};
+  });
+  return {close: () => ws.close(), request: (tag, payload = {}) => send(tag, payload),
+    // T3's thread overview is a stream; its first message is the full state.
+    busyProviders: async () => busyProviders(await send('orchestration.subscribeShell', {}, true))};
+}
+
+// Provider instances with a conversation that is running or has background work.
+function busyProviders(values) {
+  const threads = values?.find(value => Array.isArray(value?.snapshot?.threads))?.snapshot.threads;
+  if (!threads) throw new SetupError('T3 did not report its running conversations.');
+  return new Set(threads.filter(thread => thread.activeRunId || thread.pendingBackgroundTasks?.length)
+    .map(thread => thread.providerInstanceId));
 }
 
 function localT3(args) {
@@ -676,7 +699,7 @@ async function main(args, dependencies = {}) {
     if (JSON.stringify(readConnection(codexHome, {home})) !== JSON.stringify(connection)) throw new SetupError('HUB connection changed during setup; retry.');
     saveConnection(codexHome, connection);
     if (standardSetup) saveClaudeCompanion(standardRoot, connection);
-    await syncProviders(client, {home, codexHome, models, baseUrl: connection.baseUrl, key: connection.key,
+    await syncProviders(client, {home, codexHome, models, waitForIdle: dependencies.waitForIdle, baseUrl: connection.baseUrl, key: connection.key,
       ...(standardSetup ? {claudeHome, claudeBinary, beforeRefresh: () => environment.apply()} : {})});
     if (standardSetup) console.log('HUB Codex shares PERSONAL config, skills, plugins, and AGENTS.md. Auth and runtime state remain separate. Start a fresh provider process to load changes; a catalog refresh does not replace running conversations.');
     console.log(`Hub usage configured for ${data.accounts.length} accessible accounts. Fetches on request, cached for 30 seconds.`);
@@ -687,8 +710,92 @@ async function main(args, dependencies = {}) {
   }
 }
 
-module.exports = {providerName, environmentPlan, readConnection, saveConnection, routingArgs, withRoutingArgs, parseConfig, codingModels, providerPlan, syncProviders, connect, main};
-if (require.main === module) main(process.argv.slice(2)).catch(error => {
+// Update an existing connection without anyone present: a detached copy waits
+// for running HUB conversations, applies the change and retries on problems.
+const UPDATE_LIMIT_MS = 24 * 60 * 60 * 1000;
+function startUpdate(home = os.homedir()) {
+  const root = path.join(home, '.dittodub-provider-hub');
+  if (!environmentPlan(home).connection) throw new SetupError('This computer has no saved HUB connection yet. Create a setup prompt at ' + ORIGIN + '/ and follow it.');
+  const id = crypto.randomUUID(), script = path.join(root, 'update.cjs'), log = path.join(root, 'update.log');
+  for (const file of [script, log, path.join(root, 'update.id')]) fs.rmSync(file, {force: true});
+  fs.copyFileSync(__filename, script, fs.constants.COPYFILE_EXCL);
+  // A newer update replaces one that is still waiting.
+  fs.writeFileSync(path.join(root, 'update.id'), id, {mode: 0o600, flag: 'wx'});
+  fs.writeFileSync(log, '', {mode: 0o600, flag: 'wx'});
+  launch([process.execPath, script, '--run-update', id], {home, root, log});
+  console.log('The HUB update is running by itself. Progress: ' + log);
+}
+// T3 ends every process a conversation started, even detached ones, when it
+// restarts that provider. The system's own service manager keeps the update out
+// of its reach. The macOS job file stays in the HUB folder, not in Login Items.
+const UPDATE_JOB = 'com.dittodub.hub-update';
+function launch(command, {home, root, log, platform = process.platform, execute = execFileSync, start = spawn}) {
+  const quiet = {stdio: 'ignore', timeout: 15000}, PATH = process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin';
+  if (platform === 'darwin') {
+    const xml = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const string = text => '<string>' + xml(text) + '</string>', plist = path.join(root, 'update.plist');
+    fs.rmSync(plist, {force: true});
+    fs.writeFileSync(plist, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key>' + string(UPDATE_JOB) +
+      '<key>ProgramArguments</key><array>' + command.map(string).join('') + '</array><key>EnvironmentVariables</key><dict><key>HOME</key>' + string(home) +
+      '<key>PATH</key>' + string(PATH) + '</dict><key>WorkingDirectory</key>' + string(home) + '<key>RunAtLoad</key><true/><key>StandardOutPath</key>' +
+      string(log) + '<key>StandardErrorPath</key>' + string(log) + '</dict></plist>\n', {mode: 0o600, flag: 'wx'});
+    for (const domain of ['gui/' + process.getuid(), 'user/' + process.getuid()]) {
+      try { execute('/bin/launchctl', ['bootout', domain + '/' + UPDATE_JOB], quiet); } catch (_) { /* Not loaded. */ }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { execute('/bin/launchctl', ['bootstrap', domain, plist], quiet); return 'launchd'; } catch (_) { /* An earlier job may still be closing. */ }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      }
+    }
+  } else {
+    try {
+      execute('systemd-run', ['--user', '--collect', '--quiet', '--setenv=HOME=' + home, '--setenv=PATH=' + PATH, '--working-directory=' + home,
+        '--property=StandardOutput=append:' + log, '--property=StandardError=append:' + log, ...command], quiet);
+      return 'systemd';
+    } catch (_) { /* No user service manager. */ }
+  }
+  const output = fs.openSync(log, 'a', 0o600);
+  start(command[0], command.slice(1), {detached: true, stdio: ['ignore', output, output], cwd: home}).unref();
+  fs.closeSync(output);
+  return 'detached';
+}
+function notify(text) {
+  if (process.platform !== 'darwin') return;
+  try { execFileSync('/usr/bin/osascript', ['-e', 'display notification ' + JSON.stringify(text) + ' with title "DittoDub HUB"'], {stdio: 'ignore', timeout: 5000}); } catch (_) { /* The log has it too. */ }
+}
+async function runUpdate(id, {home = os.homedir(), run = main, pause = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, tell = notify} = {}) {
+  const root = path.join(home, '.dittodub-provider-hub'), started = now();
+  const current = () => { try { return fs.readFileSync(path.join(root, 'update.id'), 'utf8') === id; } catch (_) { return false; } };
+  let failures = 0, last;
+  while (current()) {
+    try {
+      await run(['--codex-home', path.join(root, 'codex')], {waitForIdle: true});
+      console.log('HUB update finished.');
+      tell('Your HUB models are up to date. Start a new chat to see them.');
+      for (const name of ['update.id', 'update.cjs', 'update.plist']) fs.rmSync(path.join(root, name), {force: true});
+      return true;
+    } catch (error) {
+      const busy = error instanceof BusyError;
+      const message = error instanceof SetupError ? error.message : 'Could not reach T3 Code or the hub.';
+      if (message !== last) console.log(busy ? message : message + ' Trying again automatically.');
+      last = message;
+      if (now() - started > UPDATE_LIMIT_MS) {
+        console.log('HUB update did not finish within a day. Run it again.');
+        tell('The HUB update could not finish. Please run it again.');
+        return false;
+      }
+      await pause(busy ? 10000 : Math.min(++failures, 10) * 60000);
+    }
+  }
+  return false;
+}
+
+module.exports = {BusyError, busyProviders, startUpdate, runUpdate, launch, providerName, environmentPlan, readConnection, saveConnection, routingArgs, withRoutingArgs, parseConfig, codingModels, providerPlan, syncProviders, connect, main};
+async function command(args) {
+  if (args[0] === '--update') return startUpdate();
+  if (args[0] === '--run-update') { if (!await runUpdate(args[1])) process.exitCode = 1; return; }
+  return main(args);
+}
+if (require.main === module) command(process.argv.slice(2)).catch(error => {
   console.error(error instanceof SetupError ? error.message
     : 'Provider/model/usage setup failed. Check the local T3 installation, private hub configuration, and network connection. Saved credentials can be reused on the next run.');
   process.exitCode = 1;

@@ -358,6 +358,12 @@ Node.js 22+ available. Reruns repair sharing, migrate older installations,
 sync models, and refresh usage without consuming another setup code or
 replacing existing credentials.
 
+Changing a HUB provider makes T3 stop the conversations running on it. To
+update a connected computer without that, run `bash "$setup_dir/setup.sh"
+--update`: it returns at once, waits under launchd or systemd for running HUB
+conversations to finish, applies the update and retries on problems. Progress
+is in `~/.dittodub-provider-hub/update.log`.
+
 HUB Codex links these common files and folders to PERSONAL's `~/.codex`:
 `config.toml`, `skills`, `plugins`, and `AGENTS.md`. This shares MCP
 registrations, plugin installation metadata/cache, skills, instructions,

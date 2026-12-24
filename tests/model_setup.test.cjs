@@ -279,3 +279,60 @@ test('an existing HUB Gemini and HUB Claude switch to live model lists once, kee
   assert.ok(again.every(item => !item.changed));
   assert.deepEqual(again.find(x => x.id === 'hub_gemini').instance.environment.find(variable => variable.name === secret.name), secret);
 });
+
+test('busy providers are those with running conversations or background work', () => {
+  const {busyProviders} = require('../scripts/configure-t3-usage.cjs');
+  const threads = [{providerInstanceId: 'hub_claude', activeRunId: 'run', pendingBackgroundTasks: []},
+    {providerInstanceId: 'hub_codex', activeRunId: null, pendingBackgroundTasks: []},
+    {providerInstanceId: 'hub_gemini', activeRunId: null, pendingBackgroundTasks: [{}]}];
+  assert.deepEqual([...busyProviders([{kind: 'snapshot', snapshot: {threads}}])], ['hub_claude', 'hub_gemini']);
+  assert.throws(() => busyProviders([]), /did not report/);
+});
+
+test('an automatic update waits for busy providers before changing anything', async () => {
+  const {syncProviders, BusyError} = require('../scripts/configure-t3-usage.cjs');
+  const home = '/home/person', claudeHome = home + '/.dittodub-provider-hub/claude';
+  const settings = {providerInstances: {hub_claude: {driver: 'claudeAgent', enabled: true, config: {homePath: claudeHome}},
+    hub_codex: {driver: 'codex', enabled: true, config: {homePath: home + '/.dittodub-provider-hub/codex', binaryPath: process.execPath}}}};
+  const calls = [];
+  const client = {request: async tag => { calls.push(tag); return {settings, providers: []}; }, busyProviders: async () => new Set(['hub_claude'])};
+  await assert.rejects(syncProviders(client, {home, codexHome: home + '/.dittodub-provider-hub/codex', claudeHome, claudeBinary: '/x/hub-claude',
+    baseUrl: 'https://hub.example/v1', models: {codex: ['gpt-6'], claudeAgent: ['claude-opus-5-6'], gemini: []}, waitForIdle: true}), BusyError);
+  assert.deepEqual(calls, ['server.getConfig']);
+});
+
+test('the update runner keeps waiting and retrying by itself, and yields to a newer update', async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const {runUpdate, BusyError} = require('../scripts/configure-t3-usage.cjs');
+  t.mock.method(console, 'log', () => {});
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-update-')), root = path.join(home, '.dittodub-provider-hub');
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  fs.mkdirSync(root); fs.writeFileSync(path.join(root, 'update.id'), 'one');
+  const results = [new BusyError('busy'), new BusyError('busy'), new Error('offline'), null], pauses = [], told = [];
+  const run = async () => { const error = results.shift(); if (error) throw error; };
+  const options = {home, run, pause: async ms => { pauses.push(ms); }, tell: text => told.push(text)};
+  assert.equal(await runUpdate('one', options), true);
+  assert.deepEqual(pauses, [10000, 10000, 60000]);
+  assert.equal(told.length, 1);
+  assert.equal(fs.existsSync(path.join(root, 'update.id')), false);
+  fs.writeFileSync(path.join(root, 'update.id'), 'two');
+  assert.equal(await runUpdate('one', options), false, 'a replaced update stops');
+});
+
+test('the update runs under the system service manager, outside the conversation that started it', t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const {launch} = require('../scripts/configure-t3-usage.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-launch-')), log = path.join(root, 'update.log');
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const calls = [], started = [];
+  const options = {home: '/home/a&b', root, log, start: (...args) => { started.push(args); return {unref() {}}; }};
+  const execute = (file, args) => { calls.push([file, args[0]]); if (args[0] === 'bootout') throw new Error('not loaded'); };
+  assert.equal(launch(['/bin/node', 'update.cjs'], {...options, platform: 'darwin', execute}), 'launchd');
+  assert.deepEqual(calls, [['/bin/launchctl', 'bootout'], ['/bin/launchctl', 'bootstrap']]);
+  const plist = fs.readFileSync(path.join(root, 'update.plist'), 'utf8');
+  assert.match(plist, /<string>\/home\/a&amp;b<\/string>/);
+  assert.doesNotMatch(plist, /KeepAlive/);
+  assert.equal(launch(['/bin/node'], {...options, platform: 'linux', execute: () => {}}), 'systemd');
+  assert.equal(launch(['/bin/node'], {...options, platform: 'linux', execute: () => { throw new Error('missing'); }}), 'detached');
+  assert.equal(started.length, 1);
+});
