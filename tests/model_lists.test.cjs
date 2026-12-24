@@ -40,15 +40,20 @@ test('Claude gets real Claude models, newest first', () => {
   assert.equal(result.last_id, 'claude-opus-4-20250514');
 });
 
-test('Antigravity gets Gemini coding models, newest first, one entry per name', () => {
-  const entry = (id, displayName, description = displayName) => ({name: 'models/' + id, displayName, description});
-  const result = list('gemini', {models: [entry('gpt-6-sol', 'GPT 6 Sol'), entry('gemini-2.5-flash', 'Gemini 3.5 Flash Lite'),
+test('Antigravity gets Gemini coding models, newest first, with levels it can group into a selector', () => {
+  const entry = (id, displayName, description = '') => ({name: 'models/' + id, displayName, description});
+  const models = [entry('gpt-6-sol', 'GPT 6 Sol'), entry('gemini-2.5-flash', 'Gemini 3.5 Flash Lite'),
     entry('gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite'), entry('gemini-3.1-flash-image', 'Image'),
     entry('gemini-4-neon-xhigh', 'Gemini 4 Neon', 'Gemini 4 Neon (XHigh)'), entry('gemini-4-neon', 'Gemini 4 Neon', 'Gemini 4 Neon (XHigh)'),
-    entry('gemini-4-neon-tiered-low', 'Tiered Low'), entry('gemini-4-neon-low', 'Gemini Neon (Low)'),
-    entry('gemini-helium', 'Gemini Helium'), entry('gemini-pro-orchestrator-neon', 'Orchestrator')]});
-  assert.deepEqual(result.models.map(m => [m.name.slice(7), m.displayName]), [['gemini-4-neon', 'Gemini 4 Neon (XHigh)'],
-    ['gemini-4-neon-low', 'Gemini Neon (Low)'], ['gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite'], ['gemini-helium', 'Gemini Helium']]);
+    entry('gemini-4-neon-tiered-low', 'Tiered Low'), entry('gemini-4-neon-low', 'Gemini Neon (Low)'), entry('gemini-4-neon-high', 'Gemini Neon (High)'),
+    entry('gemini-helium', 'Gemini Helium'), entry('gemini-pro-orchestrator-neon', 'Orchestrator')];
+  // The plain gemini-4-neon must be absent, or the CLI lists every level as a
+  // separate model. High comes first because it becomes the default.
+  const expected = [['gemini-4-neon-high', 'Gemini 4 Neon (High)'], ['gemini-4-neon-xhigh', 'Gemini 4 Neon (XHigh)'],
+    ['gemini-4-neon-low', 'Gemini 4 Neon (Low)'], ['gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite'], ['gemini-helium', 'Gemini Helium']];
+  for (const order of [models, [...models].reverse()]) {
+    assert.deepEqual(list('gemini', {models: order}).models.map(m => [m.name.slice(7), m.displayName]), expected);
+  }
 });
 
 test('an unreadable or empty list is not replaced', () => {

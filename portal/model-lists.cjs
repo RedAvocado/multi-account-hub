@@ -18,6 +18,9 @@ const CODEX_MAX_BYTES = 950000;
 const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 // How the proxy disguises other providers' models as Claude ones.
 const CLOAKED = 'claude-fable-5-dd-';
+const GEMINI_LEVEL = /^(.+)-(minimal|low|medium|high|xhigh)$/;
+const LEVEL_ORDER = ['high', 'xhigh', 'medium', 'low', 'minimal'];
+const LEVEL_NAMES = {minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh'};
 const NOT_CODING = /(image|imagine|video|audio|realtime|transcrib|tts|embedding|banana)/i;
 
 function modelListKind(req) {
@@ -76,20 +79,38 @@ function geminiList(document) {
   const models = document.models.filter(model => typeof model?.name === 'string' &&
     /^gemini-[A-Za-z0-9._-]{1,120}$/.test(id(model)) && !NOT_CODING.test(id(model)) && !/orchestrator/.test(id(model)));
   const ids = new Set(models.map(id));
-  // The CLI starts on the first model, and the proxy's order is random.
-  models.sort((a, b) => newestFirst(id(a), id(b)) || id(a).localeCompare(id(b)));
-  // Google lists some models under several IDs with one name; show each name
-  // once, under its shortest ID (gemini-4-neon rather than gemini-4-neon-xhigh).
-  const names = new Map();
+  // The CLI turns gemini-4-neon-low, -medium, ... into one model with a
+  // thinking level selector, but only when the plain gemini-4-neon (the same
+  // model at its default level) is not listed next to them.
+  const families = new Map();
   for (const model of models) {
-    if (id(model).includes('-tiered-') && ids.has(id(model).replace('-tiered-', '-'))) continue;
-    // "Gemini 4 Neon" is described as "Gemini 4 Neon (XHigh)": show its level.
-    if (model.displayName && String(model.description || '').startsWith(model.displayName + ' (')) model.displayName = model.description;
-    const name = model.displayName || id(model);
-    const shown = names.get(name);
-    if (!shown || (newestFirst(id(shown), id(model)) === 0 && id(model).length < id(shown).length)) names.set(name, model);
+    const [, family, level] = GEMINI_LEVEL.exec(id(model)) || [];
+    if (!level || family.endsWith('-tiered')) continue;
+    if (!families.has(family)) families.set(family, new Map());
+    families.get(family).set(level, model);
   }
-  return {...document, models: models.filter(model => names.get(model.displayName || id(model)) === model)};
+  const plain = model => String(model.displayName || '').replace(/ \([^()]*\)$/, '');
+  const names = new Map(), grouped = new Map();
+  for (const [family, levels] of families) {
+    if (levels.size < 2) continue;
+    const name = plain(models.find(model => id(model) === family) || {}) || plain([...levels.values()][0]) || family;
+    // The first level listed is the one a new conversation starts with.
+    const order = LEVEL_ORDER.filter(level => levels.has(level));
+    grouped.set(family, order.map(level => ({...levels.get(level), displayName: `${name} (${LEVEL_NAMES[level]})`})));
+  }
+  const familyOf = model => { const family = id(model).replace(GEMINI_LEVEL, '$1'); return grouped.has(family) ? family : null; };
+  // Google lists some other models under several IDs with one name; show each
+  // name once, under its shortest ID.
+  for (const model of models) {
+    if (familyOf(model) || id(model).includes('-tiered-') && ids.has(id(model).replace('-tiered-', '-'))) continue;
+    const name = model.displayName || id(model), shown = names.get(name);
+    const order = shown ? newestFirst(id(shown), id(model)) : 1;
+    if (order > 0 || (order === 0 && id(model).length < id(shown).length)) names.set(name, model);
+  }
+  const entries = [...[...grouped].map(([family, list]) => ({key: family, list})), ...[...names.values()].map(model => ({key: id(model), list: [model]}))];
+  // The CLI starts on the first model, and the proxy's order is random.
+  entries.sort((x, y) => newestFirst(x.key, y.key) || x.key.localeCompare(y.key));
+  return {...document, models: entries.flatMap(entry => entry.list)};
 }
 
 const LISTS = {codex: [codexList, 'models'], claude: [claudeList, 'data'], gemini: [geminiList, 'models']};

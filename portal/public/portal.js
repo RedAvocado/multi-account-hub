@@ -1130,7 +1130,7 @@ Setup is complete only when all of these are true:
 - T3 Code is open and initial onboarding is complete.
 - A working Node.js 22-or-newer executable and npm are available.
 - Compatible Codex and Claude executables are installed and reachable by T3.
-- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog. When the catalog offers gemini-* models, HUB Gemini is also enabled and ready on T3's Antigravity driver (sign-in method: Gemini API key), with the Antigravity CLI installed, and shows the Gemini models setup reported. Antigravity reads this list from the hub, so each thinking level is its own entry (for example gemini-4-neon-low) instead of an effort option.
+- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog. When the catalog offers gemini-* models, HUB Gemini is also enabled and ready on T3's Antigravity driver (sign-in method: Gemini API key), with the Antigravity CLI installed, and shows the Gemini models setup reported. Antigravity reads this list from the hub and offers a Thinking Level option on models that have several levels (gemini-4-neon at Low to Extra).
 - The model lists come from the hub itself: HUB Claude's environment in T3 has ANTHROPIC_BASE_URL and CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1, and HUB Gemini's has AGY_LLM_GATEWAY_URL and AGY_LLM_GATEWAY_API_KEY. The helper sets these; HUB Codex needs nothing extra. New hub models then appear without rerunning setup.
 - Each HUB provider completes a separate fresh conversation.
 - Per-account usage is visible in T3 for accounts that expose it.
