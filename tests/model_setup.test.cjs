@@ -289,16 +289,30 @@ test('busy providers are those with running conversations or background work', (
   assert.throws(() => busyProviders([]), /did not report/);
 });
 
-test('an automatic update waits for busy providers before changing anything', async () => {
+test('an automatic update leaves busy providers for later and finishes the others', async t => {
   const {syncProviders, BusyError} = require('../scripts/configure-t3-usage.cjs');
-  const home = '/home/person', claudeHome = home + '/.dittodub-provider-hub/claude';
-  const settings = {providerInstances: {hub_claude: {driver: 'claudeAgent', enabled: true, config: {homePath: claudeHome}},
-    hub_codex: {driver: 'codex', enabled: true, config: {homePath: home + '/.dittodub-provider-hub/codex', binaryPath: process.execPath}}}};
-  const calls = [];
-  const client = {request: async tag => { calls.push(tag); return {settings, providers: []}; }, busyProviders: async () => new Set(['hub_claude'])};
-  await assert.rejects(syncProviders(client, {home, codexHome: home + '/.dittodub-provider-hub/codex', claudeHome, claudeBinary: '/x/hub-claude',
-    baseUrl: 'https://hub.example/v1', models: {codex: ['gpt-6'], claudeAgent: ['claude-opus-5-6'], gemini: []}, waitForIdle: true}), BusyError);
-  assert.deepEqual(calls, ['server.getConfig']);
+  t.mock.method(console, 'log', () => {});
+  const home = '/home/person', root = home + '/.dittodub-provider-hub', claudeHome = root + '/claude';
+  const settings = {providerInstances: {hub_claude: {driver: 'claudeAgent', displayName: 'HUB Claude', enabled: true, config: {homePath: claudeHome}},
+    hub_codex: {driver: 'codex', enabled: true, config: {homePath: root + '/codex', binaryPath: process.execPath}}}};
+  const providers = [{instanceId: 'hub_codex', installed: true, status: 'ready', models: [{slug: 'gpt-6'}]},
+    {instanceId: 'hub_claude', installed: true, status: 'ready', models: []}];
+  let busy = ['hub_claude', 'hub_codex'], calls = [];
+  const client = {busyProviders: async () => new Set(busy), request: async (tag, payload) => {
+    calls.push(payload?.providerInstanceMutation?.instanceId || tag);
+    if (payload?.providerInstanceMutation) settings.providerInstances[payload.providerInstanceMutation.instanceId] = payload.providerInstanceMutation.instance;
+    return {settings, providers};
+  }};
+  const sync = () => syncProviders(client, {home, codexHome: root + '/codex', claudeHome, claudeBinary: '/x/hub-claude',
+    baseUrl: 'https://hub.example/v1', models: {codex: ['gpt-6'], claudeAgent: [], gemini: []}, waitForIdle: true});
+  await assert.rejects(sync(), BusyError);
+  assert.deepEqual(calls, ['server.getConfig'], 'nothing changes while every provider is busy');
+  busy = ['hub_claude'];
+  await assert.rejects(sync(), error => error instanceof BusyError && /\(HUB Claude\)/.test(error.message));
+  assert.ok(calls.includes('hub_codex') && !calls.includes('hub_claude'));
+  calls = []; busy = [];
+  await sync();
+  assert.ok(calls.includes('hub_claude') && !calls.includes('hub_codex'));
 });
 
 test('the update runner keeps waiting and retrying by itself, and yields to a newer update', async t => {

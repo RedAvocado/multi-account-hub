@@ -517,14 +517,18 @@ async function syncProviders(client, options) {
   // Plan both providers before writing anything, including collision checks.
   const plan = providerPlan(before.settings, {...options, catalog: before.providers,
     codexBinary: findCodexBinary(before.settings, options.home)});
-  // Changing a provider makes T3 stop the conversations running on it. Check
-  // all of them before the first change, so an update is never left half done.
+  // Changing a provider makes T3 stop the conversations running on it. Leave a
+  // busy one for a later pass and finish the others now.
+  const waiting = new Set();
   if (options.waitForIdle) {
-    const changing = plan.filter(item => item.changed && !item.created).map(item => item.id);
+    const changing = plan.filter(item => item.changed && !item.created);
     const busy = changing.length ? await client.busyProviders() : new Set();
-    if (changing.some(id => busy.has(id))) throw new BusyError('Waiting for running HUB conversations to finish. The update then completes by itself.');
+    for (const item of changing) if (busy.has(item.id)) waiting.add(item.id);
   }
-  for (const item of plan.filter(item => item.changed)) {
+  const wait = () => { throw new BusyError('Waiting for running HUB conversations to finish (' +
+    plan.filter(item => waiting.has(item.id)).map(item => item.instance.displayName || item.id).join(', ') + '). The update then completes by itself.'); };
+  if (waiting.size && !plan.some(item => item.changed && !waiting.has(item.id))) wait();
+  for (const item of plan.filter(item => item.changed && !waiting.has(item.id))) {
     // Re-read settings so a change made in T3 while discovery ran is retained.
     const current = (await client.request('server.getConfig')).settings;
     const fresh = providerPlan(current, {...options, catalog: before.providers,
@@ -544,7 +548,7 @@ async function syncProviders(client, options) {
     await waitForInstall(client, gemini.id);
     result = await client.request('server.refreshProviders', {fresh: true, refreshModels: true});
   }
-  for (const item of plan) {
+  for (const item of plan.filter(item => !waiting.has(item.id))) {
     const provider = result.providers?.find(provider => provider.instanceId === item.id);
     const visible = new Set(provider?.models?.map(model => model.slug) || []);
     // The Antigravity CLI lists the hub's models plus a few of its own; the
@@ -573,6 +577,7 @@ async function syncProviders(client, options) {
     console.log(`${item.instance.displayName || item.id}: ${expected.length} hub coding models registered (${item.added} added).`);
     if (!expected.length) console.log(`No ${{codex: 'OpenAI or Grok', gemini: 'Gemini', claudeAgent: 'Anthropic'}[item.key]} models are currently advertised for this connection. Connect or request an account, then rerun setup.`);
   }
+  if (waiting.size) wait();
 }
 
 async function connect(origin, token) {
@@ -712,7 +717,7 @@ async function main(args, dependencies = {}) {
 
 // Update an existing connection without anyone present: a detached copy waits
 // for running HUB conversations, applies the change and retries on problems.
-const UPDATE_LIMIT_MS = 24 * 60 * 60 * 1000;
+const UPDATE_LIMIT_MS = 7 * 24 * 60 * 60 * 1000;
 function startUpdate(home = os.homedir()) {
   const root = path.join(home, '.dittodub-provider-hub');
   if (!environmentPlan(home).connection) throw new SetupError('This computer has no saved HUB connection yet. Create a setup prompt at ' + ORIGIN + '/ and follow it.');
@@ -779,11 +784,12 @@ async function runUpdate(id, {home = os.homedir(), run = main, pause = ms => new
       if (message !== last) console.log(busy ? message : message + ' Trying again automatically.');
       last = message;
       if (now() - started > UPDATE_LIMIT_MS) {
-        console.log('HUB update did not finish within a day. Run it again.');
+        console.log('HUB update did not finish within a week. Run it again.');
         tell('The HUB update could not finish. Please run it again.');
         return false;
       }
-      await pause(busy ? 10000 : Math.min(++failures, 10) * 60000);
+      // Check often at first, then less for work that runs for hours.
+      await pause(busy ? (now() - started < 600000 ? 10000 : 60000) : Math.min(++failures, 10) * 60000);
     }
   }
   return false;
