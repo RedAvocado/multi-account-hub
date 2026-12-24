@@ -1101,12 +1101,12 @@ Use normal shell tools and local APIs for installation. You may use computer or 
 
 ====================================================================
 T3 Code + DittoDub Provider HUB: complete setup and recovery
-Guide updated October 30, 2026.
+Guide updated December 24, 2026.
 ====================================================================
 
 This guide is for a coding assistant to execute, including installation, enrollment, automatic repairs, and verification. The person requesting setup should not have to operate Terminal, copy setup codes, configure providers, or troubleshoot routine errors.
 
-The recovery procedures below come from a successful macOS setup on October 29, 2026. The HUB installer and integration helper were checked again on October 30. Start with the current official software; use the compatibility fixes when the installed version needs them.
+The recovery procedures below come from a successful macOS setup on October 29, 2026. The HUB installer, integration helper, and compatibility adapter were run again on December 24 against T3 0.1.17. Start with the current official software; use the compatibility fixes when the installed version needs them.
 
 ## What makes setup unattended
 
@@ -1130,7 +1130,8 @@ Setup is complete only when all of these are true:
 - T3 Code is open and initial onboarding is complete.
 - A working Node.js 22-or-newer executable and npm are available.
 - Compatible Codex and Claude executables are installed and reachable by T3.
-- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog. When the catalog offers gemini-* models, HUB Gemini is also enabled and ready on T3's Antigravity driver (sign-in method: Gemini API key), with the Antigravity CLI installed, and shows the Gemini models setup reported (Antigravity's own names such as gemini-4-neon, each with an effort option; these differ from the hub's catalog names such as gemini-4-neon-xhigh).
+- HUB Codex and HUB Claude are enabled, ready, and show appropriate models from the current HUB catalog. When the catalog offers gemini-* models, HUB Gemini is also enabled and ready on T3's Antigravity driver (sign-in method: Gemini API key), with the Antigravity CLI installed, and shows the Gemini models setup reported. Antigravity reads this list from the hub, so each thinking level is its own entry (for example gemini-4-neon-low) instead of an effort option.
+- The model lists come from the hub itself: HUB Claude's environment in T3 has ANTHROPIC_BASE_URL and CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1, and HUB Gemini's has AGY_LLM_GATEWAY_URL and AGY_LLM_GATEWAY_API_KEY. The helper sets these; HUB Codex needs nothing extra. New hub models then appear without rerunning setup.
 - Each HUB provider completes a separate fresh conversation.
 - Per-account usage is visible in T3 for accounts that expose it.
 - Shared configuration paths resolve correctly and existing personal files are preserved.
@@ -1261,11 +1262,11 @@ If the generic prerequisite error disappears with --t3, the problem is the assum
 
 ### Missing versioned T3 path
 
-The October 30 installer still assumes ~/.t3/runtime/versions/<serverVersion>/t3. The verified desktop installation instead provides ~/.t3/bin/t3.
+The current installer and helper look for both ~/.t3/runtime/versions/<serverVersion>/t3 and ~/.t3/bin/t3, so this section normally does not apply. Use it only when T3's CLI is somewhere else and the check above fails without --t3.
 
 For an existing saved HUB connection, skip the shell installer and run the registration adapter in section 5 with --t3 supplied internally. No compatibility link is needed.
 
-For first enrollment, the shell installer performs its own check before reading the code and does not accept --t3. If the current script still has this mismatch:
+For first enrollment, the shell installer performs its own check before reading the code and does not accept --t3. If its check cannot find the CLI:
 1. Read serverVersion from the current runtime JSON and validate its version format.
 2. Verify the actual desktop CLI works.
 3. Only if the expected versioned executable is absent, create a temporary link to the actual CLI at that exact expected path.
@@ -1323,7 +1324,9 @@ Supply that credential through protected stdin. Do not request that an administr
 
 ### Why the original installer can stop partway through
 
-In the verified T3 0.1.5 release, the installer saved the credential and usage source, then failed with "T3 rejected the settings request." The underlying response was:
+The current helper already uses the supported API, so the shell installer normally registers everything itself. Still run the adapter below once: it also gives the HUB providers the executable paths they need and enables them.
+
+With T3 0.1.5, an earlier installer saved the credential and usage source, then failed with "T3 rejected the settings request." The underlying response was:
 
 ${fence}
 Unknown request tag: server.getSettings
@@ -1643,6 +1646,7 @@ Never edit the TCC database, use tccutil to grant access, or otherwise bypass ma
 - HUB Gemini needs attention: check in T3 Settings > Providers that the Antigravity CLI is installed (install it there if not), then rerun setup. Keep its sign-in method as Gemini API key and its GOOGLE_GEMINI_BASE_URL pointing at this hub. Never switch it to Google account sign-in or enter another API key: that bypasses the hub.
 - One HUB entry is disabled: enable that requested HUB instance while preserving unrelated provider preferences. Rerun registration and verify its ready state.
 - Provider is ready but a new turn fails: read the test turn's actual error. Check its selected HUB instance, model access, binary, routing, and fresh-process state. Retry only after addressing the cause.
+- A new hub model is missing from one HUB provider: rerun the section 5 registration once, which switches HUB Claude and HUB Gemini to the hub's live lists, then start a new conversation. HUB Claude shows a brand-new model from its second start. If it is still missing, update that provider's CLI (Codex, Claude Code, or Antigravity), because an old version can hide newer models.
 - Provider models are missing: read the live /v1/models catalog through the helper's existing authenticated connection and sync it. Preserve custom entries and model preferences.
 - An MCP server, skill, or plugin works in personal Claude or Codex but not in the HUB provider: check that the HUB path links to the personal path, that the plugin is enabled in the shared settings.json, and, for Claude servers added with claude mcp add, that HUB Claude's .claude.json has the entry (section 6). Start a fresh conversation; running provider processes do not reload MCP configuration.
 - Usage is empty or temporarily returns 503: verify the enabled HUB usage source and saved authorization. Retry bounded read-only refreshes with backoff. Confirm unavailable account telemetry honestly; do not invent limits or alter inference credentials.
