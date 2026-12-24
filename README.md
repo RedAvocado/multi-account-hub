@@ -437,8 +437,26 @@ models. This refresh is discovery, not a guarantee that an existing cached
 Codex process or conversation reloads its environment. Use a fresh provider
 process/conversation to load the shared environment; if T3 reuses a stale
 process, recover or restart that provider through T3. The installer does
-not restart T3 or terminate active conversations. Rerun setup when new hub
-models or account access are added; catalog sync is not continuous.
+not restart T3 or terminate active conversations.
+
+#### Live model lists
+
+New models reach connected computers without rerunning setup. Every 30 minutes
+`update-clis.py` asks the providers what they serve now, updates `catalogs/`
+and writes a `Latest models:` line to `cli-update.log`. Each app then asks the
+hub for its list, and `portal/model-lists.cjs` answers with only the models
+that app can use, newest first:
+
+| App | How it asks | Turned on by |
+| --- | --- | --- |
+| Codex | `GET /v1/models?client_version=...` | On by default in recent versions. |
+| Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. |
+| Antigravity | `GET /v1beta/models` | `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`, set by setup. Each thinking level is its own entry. |
+
+Codex silently ignores a list over 1 MiB, so the oldest GPT models are left out
+once the list passes 950,000 bytes. Computers connected before December 24,
+2026 need setup once more to turn on the Claude and Antigravity lists. Apps
+must still be updated themselves: some models need a minimum app version.
 
 To verify onboarding without touching user state:
 

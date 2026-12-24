@@ -262,3 +262,23 @@ test('legacy alternate HUB endpoint survives migration independently of shared c
   assert.equal(readConnection(f.codex, {home: f.home, origins: [origin, alternate]}).baseUrl, alternate + '/v1');
   assert.equal(fs.readFileSync(f.config, 'utf8'), '');
 });
+
+test('an earlier HUB Claude launcher gains the live model list; an edited one is kept', t => {
+  const f = fixture(t);
+  f.seed(); f.credentials();
+  f.write('.dittodub-provider-hub/codex/hub-connection.json', JSON.stringify({version: 1, baseUrl: origin + '/v1'}));
+  const earlier = '#!/bin/sh\nset -eu\nexport ANTHROPIC_BASE_URL="' + origin + '"\n' +
+    'export ANTHROPIC_AUTH_TOKEN="$(cat "$HOME/.dittodub-provider-hub/device-key")"\n' +
+    'unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY\n' +
+    'exec claude "$@"\n';
+  const launcher = f.write('.dittodub-provider-hub/hub-claude', earlier, 0o700);
+  f.plan().apply();
+  const updated = fs.readFileSync(launcher, 'utf8');
+  assert.match(updated, /^export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="\$\{CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY:-1\}"$/m);
+  assert.equal(updated.replace(/^export CLAUDE_CODE_ENABLE.*\n/m, ''), earlier);
+  assert.ok(fs.statSync(launcher).mode & 0o100);
+  const edited = earlier.replace('exec claude', 'exec my-claude');
+  fs.writeFileSync(launcher, edited);
+  f.plan().apply();
+  assert.equal(fs.readFileSync(launcher, 'utf8'), edited);
+});

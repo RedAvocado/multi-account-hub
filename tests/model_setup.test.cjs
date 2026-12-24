@@ -11,7 +11,7 @@ const models = {codex: ['gpt-6.1-terra', 'gpt-6-astra'], claudeAgent: ['claude-o
 function options(home = '/test-home') {
   return {home, codexHome: path.join(home, '.dittodub-provider-hub/codex'),
     codexBinary: '/installed/codex', claudeHome: path.join(home, '.dittodub-provider-hub/claude'),
-    claudeBinary: path.join(home, '.dittodub-provider-hub/hub-claude'), models};
+    claudeBinary: path.join(home, '.dittodub-provider-hub/hub-claude'), models, baseUrl: 'https://hub.example.com/v1'};
 }
 
 test('catalog selects both coding families dynamically and excludes image/audio/internal helpers', () => {
@@ -174,7 +174,9 @@ test('HUB Gemini runs on the Antigravity driver in Gemini API key mode, pointed 
   assert.deepEqual(plan.map(x => x.id), ['hub_codex', 'hub_gemini', 'hub_claude']);
   const [codex, gemini] = plan;
   assert.deepEqual(gemini.instance, {driver: 'antigravity', displayName: 'HUB Gemini', enabled: true,
-    environment: [{name: 'GOOGLE_GEMINI_BASE_URL', value: origin, sensitive: false}],
+    environment: [{name: 'GOOGLE_GEMINI_BASE_URL', value: origin, sensitive: false},
+      {name: 'AGY_LLM_GATEWAY_URL', value: origin, sensitive: false},
+      {name: 'AGY_LLM_GATEWAY_API_KEY', value: deviceKey, sensitive: true}],
     config: {authMethod: 'gemini-api-key', apiKey: deviceKey}});
   assert.equal(gemini.created, true);
   assert.deepEqual(codex.instance.config.customModels, models.codex);
@@ -247,4 +249,33 @@ test('HUB Gemini with no servable model needs attention', async t => {
   const client = fakeClient({providerInstances: {}}, {antigravityModels: ['gemini-3.1-pro']});
   await assert.rejects(syncProviders(client, {...geminiOptions(home), claudeHome: undefined, claudeBinary: undefined, codexBinary: '/x'}),
     /HUB Gemini needs attention/);
+});
+
+test('an existing HUB Gemini and HUB Claude switch to live model lists once, keeping other settings', () => {
+  const settings = {providerInstances: {
+    hub_gemini: {driver: 'antigravity', displayName: 'My Gemini', enabled: true,
+      environment: [{name: 'GOOGLE_GEMINI_BASE_URL', value: origin, sensitive: false}, {name: 'KEEP', value: 'yes', sensitive: false}],
+      config: {authMethod: 'gemini-api-key', apiKey: 'secret-reference'}},
+    hub_claude: {driver: 'claudeAgent', enabled: true, environment: [{name: 'KEEP', value: 'yes', sensitive: false}],
+      config: {homePath: options().claudeHome, customModels: models.claudeAgent}}}};
+  const plan = providerPlan(settings, geminiOptions());
+  const gemini = plan.find(x => x.id === 'hub_gemini'), claude = plan.find(x => x.id === 'hub_claude');
+  const value = (item, name) => item.instance.environment.find(variable => variable.name === name)?.value;
+  assert.equal(gemini.changed, true);
+  assert.equal(gemini.upgraded, true);
+  assert.equal(gemini.instance.displayName, 'My Gemini');
+  assert.equal(value(gemini, 'AGY_LLM_GATEWAY_URL'), origin);
+  assert.equal(value(gemini, 'KEEP'), 'yes');
+  assert.equal(claude.changed, true);
+  assert.equal(value(claude, 'ANTHROPIC_BASE_URL'), origin);
+  assert.equal(value(claude, 'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY'), '1');
+  assert.equal(value(claude, 'KEEP'), 'yes');
+  for (const item of plan) settings.providerInstances[item.id] = structuredClone(item.instance);
+  // T3 returns sensitive values redacted, and a user may turn the live list off.
+  const secret = settings.providerInstances.hub_gemini.environment.find(variable => variable.name === 'AGY_LLM_GATEWAY_API_KEY');
+  secret.value = ''; secret.valueRedacted = true;
+  settings.providerInstances.hub_claude.environment.find(variable => variable.name.startsWith('CLAUDE_CODE')).value = '0';
+  const again = providerPlan(settings, geminiOptions());
+  assert.ok(again.every(item => !item.changed));
+  assert.deepEqual(again.find(x => x.id === 'hub_gemini').instance.environment.find(variable => variable.name === secret.name), secret);
 });

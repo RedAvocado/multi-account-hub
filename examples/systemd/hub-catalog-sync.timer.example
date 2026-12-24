@@ -1,0 +1,12 @@
+# Multi-Account Hub: check for new models every 30 minutes.
+[Unit]
+Description=Multi-Account Hub CLI and model catalog sync timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

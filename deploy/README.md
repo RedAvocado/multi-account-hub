@@ -103,19 +103,21 @@ signed in once lingering is on:
 ```bash
 sudo loginctl enable-linger "$USER"
 mkdir -p ~/.config/systemd/user
-for unit in hub-proxy.service hub@.service hub-tunnel.service hub-update.service hub-update.timer; do
+for unit in hub-proxy.service hub@.service hub-tunnel.service hub-update.service hub-update.timer hub-catalog-sync.service hub-catalog-sync.timer; do
   sed -e "s#__NODE__#$(command -v node)#" -e "s#__CLOUDFLARED__#$(command -v cloudflared)#" \
     examples/systemd/$unit.example > ~/.config/systemd/user/$unit
 done
 systemctl --user daemon-reload
-systemctl --user enable --now hub-proxy hub@gateway hub@monitor hub-tunnel hub-update.timer
+systemctl --user enable --now hub-proxy hub@gateway hub@monitor hub-tunnel hub-update.timer hub-catalog-sync.timer
 ```
 
 Add `hub@portal` for a hub with a website. Build the proxy and router on the
 machine itself (`python3 scripts/build-upstream.py`); the router plugin is
 `plugins/key-router-vX.Y.Z.so`, with `store: {version: "X.Y.Z"}` under
-`plugins.configs.key-router` in `guarded-config.yaml`. `watchdog.py` and
-`update-clis.py` are macOS tools; systemd restarts a stopped service.
+`plugins.configs.key-router` in `guarded-config.yaml`. `watchdog.py` is a macOS
+tool; systemd restarts a stopped service. `hub-catalog-sync.timer` runs
+`update-clis.py` every 30 minutes to keep the model lists current; it needs
+Claude Code at `~/.local/bin/claude`.
 
 The tunnel unit passes `--post-quantum`, so the connection from the hub to
 Cloudflare only uses post-quantum key agreement.

@@ -21,6 +21,7 @@ const {createGatewayDiagnostics} = require('./portal/gateway-diagnostics.cjs');
 const {createErrorBodyCapture} = require('./portal/error-reason.cjs');
 const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta} = require('./portal/stream-inspector.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
+const {modelListKind, forwardModelList} = require('./portal/model-lists.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 const {createWorkers} = require('./workers/worker-service.cjs');
 const {createWorkerApi} = require('./workers/worker-api.cjs');
@@ -371,6 +372,13 @@ const server = http.createServer((req, res) => {
       return current?.id === key.id && current.identity?.name === key.identity?.name &&
         current.identity?.email === key.identity?.email;
     });
+    return;
+  }
+  // Codex, Claude Code and Antigravity each get only the models they can use.
+  const listKind = modelListKind(req);
+  if (listKind) {
+    forwardModelList(listKind, res, {host: '127.0.0.1', port: backendPort, path: req.url,
+      method: 'GET', headers: backendHeaders(req, false, key.authorization)});
     return;
   }
   let onDone, onReqChunk, onResChunk;

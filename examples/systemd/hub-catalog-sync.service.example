@@ -1,0 +1,15 @@
+# Multi-Account Hub: update Claude Code, find new Claude, Codex and Gemini
+# models, and reload the proxy's model catalogs.
+[Unit]
+Description=Multi-Account Hub CLI and model catalog sync
+After=hub-proxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/cliproxy-hub/update-clis.py
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+UnsetEnvironment=SSH_AUTH_SOCK
+TimeoutStartSec=5min

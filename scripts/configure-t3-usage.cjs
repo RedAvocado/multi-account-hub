@@ -11,6 +11,8 @@ const {execFileSync} = require('node:child_process');
 // The hub fills in its own addresses when it serves this script.
 const HUB_ORIGINS = ['__HUB_ORIGIN__', /* __HUB_ALTERNATE_ORIGINS__ */];
 const ORIGIN = HUB_ORIGINS[0];
+// Claude Code lists the hub's models itself when this is on.
+const CLAUDE_DISCOVERY = 'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY';
 class SetupError extends Error {}
 
 function option(args, name) {
@@ -137,13 +139,15 @@ function saveClaudeCompanion(root, connection) {
   ownedDirectory(root); ownedDirectory(directory);
   fs.mkdirSync(directory, {recursive: true, mode: 0o700});
   if (!lstat(device)) fs.writeFileSync(device, connection.key + '\n', {mode: 0o600, flag: 'wx'});
-  if (!lstat(wrapper)) {
-    const origin = new URL(connection.baseUrl).origin;
-    fs.writeFileSync(wrapper, '#!/bin/sh\nset -eu\nexport ANTHROPIC_BASE_URL=' + JSON.stringify(origin) + '\n' +
-      'export ANTHROPIC_AUTH_TOKEN="$(cat "$HOME/.dittodub-provider-hub/device-key")"\n' +
-      'unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY\n' +
-      'exec claude "$@"\n', {mode: 0o700, flag: 'wx'});
-  }
+  const launcher = discovery => '#!/bin/sh\nset -eu\nexport ANTHROPIC_BASE_URL=' + JSON.stringify(new URL(connection.baseUrl).origin) + '\n' +
+    'export ANTHROPIC_AUTH_TOKEN="$(cat "$HOME/.dittodub-provider-hub/device-key")"\n' + discovery +
+    'unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY\n' +
+    'exec claude "$@"\n';
+  // Claude Code reads the hub's current model list each time it starts.
+  const current = launcher(`export ${CLAUDE_DISCOVERY}="\${${CLAUDE_DISCOVERY}:-1}"\n`);
+  if (!lstat(wrapper)) fs.writeFileSync(wrapper, current, {mode: 0o700, flag: 'wx'});
+  // Update a launcher written by an earlier setup; an edited one is kept.
+  else if (fs.readFileSync(wrapper, 'utf8') === launcher('')) writeAtomic(wrapper, current);
 }
 
 // Copy entries PERSONAL lacks from an unshared HUB folder. Existing PERSONAL
@@ -388,6 +392,10 @@ function normalizedHome(value, home) {
 // API key mode. The device key is the API key and the hub is the Gemini API
 // endpoint, so requests reach the hub's Google accounts in Gemini's own format.
 const GEMINI_BASE_VARIABLE = 'GOOGLE_GEMINI_BASE_URL';
+// With a model gateway set, the CLI loads its model list from the hub instead
+// of using the list it shipped with.
+const GEMINI_GATEWAY_URL = 'AGY_LLM_GATEWAY_URL';
+const GEMINI_GATEWAY_KEY = 'AGY_LLM_GATEWAY_API_KEY';
 const GEMINI_EFFORT = /-(?:minimal|low|medium|high|xhigh|tiered)$/;
 // The CLI sends a model family (gemini-4-neon) and the effort separately.
 function geminiFamily(slug) { return slug.replace(GEMINI_EFFORT, ''); }
@@ -404,17 +412,35 @@ function geminiPlan(instances, {gemini, key, origin}) {
   if (current && !earlier && !ours) throw new SetupError('hub_gemini already refers to another provider. Resolve that name conflict in T3 before rerunning setup.');
   if (!current && !gemini.length) return null;
   const keep = ours ? current : {};
-  const others = (Array.isArray(keep.environment) ? keep.environment : []).filter(variable => variable?.name !== GEMINI_BASE_VARIABLE);
+  const stored = Array.isArray(keep.environment) ? keep.environment : [];
+  const others = stored.filter(variable => ![GEMINI_BASE_VARIABLE, GEMINI_GATEWAY_URL, GEMINI_GATEWAY_KEY].includes(variable?.name));
+  // A stored key comes back redacted; keep that reference as it is.
+  const gatewayKey = stored.find(variable => variable?.name === GEMINI_GATEWAY_KEY && variable.sensitive && (variable.value || variable.valueRedacted));
+  const live = Boolean(gatewayKey) && stored.find(variable => variable?.name === GEMINI_GATEWAY_URL)?.value === origin;
   const apiKey = ours ? keep.config?.apiKey : undefined;
   const instance = {...keep, driver: 'antigravity', displayName: keep.displayName || 'HUB Gemini',
     enabled: ours ? keep.enabled : true,
-    environment: [...others, {name: GEMINI_BASE_VARIABLE, value: origin, sensitive: false}],
+    environment: [...others, {name: GEMINI_BASE_VARIABLE, value: origin, sensitive: false},
+      {name: GEMINI_GATEWAY_URL, value: origin, sensitive: false},
+      live ? gatewayKey : {name: GEMINI_GATEWAY_KEY, value: key, sensitive: true}],
     config: {...(ours ? keep.config : {}), authMethod: 'gemini-api-key', apiKey: key}};
   // A stored key comes back redacted; rewrite it only when it is missing.
-  const changed = !ours || keep.config?.authMethod !== 'gemini-api-key' || !apiKey;
+  const changed = !ours || keep.config?.authMethod !== 'gemini-api-key' || !apiKey || !live;
   if (!changed) instance.config.apiKey = apiKey;
   return {id: 'hub_gemini', driver: 'antigravity', key: 'gemini', instance, added: 0,
-    created: !current, converted: earlier, changed};
+    created: !current, converted: earlier, upgraded: Boolean(ours && !live), changed};
+}
+
+// T3 waits for Claude's live model list only when it sees both the switch and
+// the hub address in the provider's own environment, not in the launcher.
+function claudeEnvironment(environment, origin) {
+  const current = Array.isArray(environment) ? environment : [];
+  const address = {name: 'ANTHROPIC_BASE_URL', value: origin, sensitive: false};
+  const next = current.filter(variable => variable?.name !== address.name);
+  const existing = current.find(variable => variable?.name === address.name);
+  next.push(existing?.value === origin ? existing : address);
+  if (!current.some(variable => variable?.name === CLAUDE_DISCOVERY)) next.push({name: CLAUDE_DISCOVERY, value: '1', sensitive: false});
+  return {environment: next, changed: existing?.value !== origin || next.length !== current.length};
 }
 
 function providerPlan(settings, {home, codexHome, codexBinary, claudeHome, claudeBinary, models, baseUrl = ORIGIN + '/v1', catalog = [], key}) {
@@ -453,10 +479,11 @@ function providerPlan(settings, {home, codexHome, codexBinary, claudeHome, claud
         throw new SetupError('HUB Codex uses shadowHomePath or T3CODE_CODEX_LAUNCH_ARGS, which overrides its home/routing settings. Resolve that conflict before rerunning.');
       }
       const launchArgs = target.driver === 'codex' ? withRoutingArgs(instance.config?.launchArgs, baseUrl, codexHome) : undefined;
-      const next = {...instance, config: {...instance.config, customModels: [...kept, ...additions],
+      const claude = target.driver === 'claudeAgent' ? claudeEnvironment(instance.environment, new URL(baseUrl).origin) : undefined;
+      const next = {...instance, ...(claude ? {environment: claude.environment} : {}), config: {...instance.config, customModels: [...kept, ...additions],
         ...(launchArgs === undefined ? {} : {launchArgs})}};
       plan.push({id, driver: target.driver, key: target.key, instance: next, added: additions.length, created: !instances[id],
-        changed: !instances[id] || additions.length > 0 || kept.length !== current.length || launchArgs !== undefined && launchArgs !== instance.config?.launchArgs});
+        changed: !instances[id] || additions.length > 0 || Boolean(claude?.changed) || kept.length !== current.length || launchArgs !== undefined && launchArgs !== instance.config?.launchArgs});
     }
   }
   if (geminiItem) plan.splice(plan.findIndex(item => item.id === 'hub_codex') + 1, 0, geminiItem);
@@ -512,10 +539,10 @@ async function syncProviders(client, options) {
   for (const item of plan) {
     const provider = result.providers?.find(provider => provider.instanceId === item.id);
     const visible = new Set(provider?.models?.map(model => model.slug) || []);
-    // The Antigravity CLI lists its own models; the hub serves the families
-    // it advertises (for example gemini-4-neon at any effort).
+    // The Antigravity CLI lists the hub's models plus a few of its own; the
+    // hub also serves the families it advertises (gemini-4-neon at any effort).
     const served = new Set(options.models.gemini || []);
-    const expected = item.driver === 'antigravity' ? [...visible].filter(model => served.has(geminiFamily(model))).sort()
+    const expected = item.driver === 'antigravity' ? [...visible].filter(model => served.has(model) || served.has(geminiFamily(model))).sort()
       : options.models[item.key] || [];
     if (provider?.enabled === false) {
       console.log(`${item.instance.displayName || item.id}: models saved; provider remains disabled by your settings.`);
@@ -526,8 +553,9 @@ async function syncProviders(client, options) {
       throw new SetupError(`${item.instance.displayName || item.id} needs attention in T3 Settings > Providers. Check CLI installation, version, and authentication, then rerun setup. Saved credentials and settings were preserved.`);
     }
     // Hide models HUB Gemini cannot serve (Antigravity models the hub has no
-    // account for) once, when it is created or converted. Later choices in T3 are kept.
-    const unserved = item.driver === 'antigravity' && (item.created || item.converted) ? [...visible].filter(model => !expected.includes(model)) : [];
+    // account for) once, when it is created, converted or switched to the live
+    // list. Later choices in T3 are kept.
+    const unserved = item.driver === 'antigravity' && (item.created || item.converted || item.upgraded) ? [...visible].filter(model => !expected.includes(model)) : [];
     if (unserved.length) await client.request('server.updateSettings', {patch: {setModelsHidden:
       unserved.map(model => ({provider: item.id, model, hidden: true}))}});
     if (item.driver === 'antigravity') {

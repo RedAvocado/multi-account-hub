@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""Update only the hub's Codex CLI and the user's native Claude CLI.
+"""Update the hub's Codex, Claude, and Antigravity CLIs and model catalogs.
 
-The previous Codex releases remain available for rollback. No prompts or
-credentials are logged, and the active release is switched only after a new
-installation passes local startup checks.
+The previous Codex and Antigravity releases remain available for rollback. No
+prompts or credentials are logged, and active releases are switched only after
+new installations pass local startup checks.
 """
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 
 BASE = Path.home() / ".local/share/cliproxy-hub"
 RELEASES = BASE / "codex-releases"
 CURRENT = BASE / "codex-current"
 CLAUDE = Path.home() / ".local/bin/claude"
+ANTIGRAVITY_BASE = Path.home() / ".local/share/antigravity-cli"
+ANTIGRAVITY_WRAPPER = Path.home() / ".local/bin/agy"
+ANTIGRAVITY_MANIFEST_URL = (
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json"
+)
+ANTIGRAVITY_DOWNLOAD_PREFIX = "https://storage.googleapis.com/antigravity-public/"
 NPM = Path("/opt/homebrew/bin/npm")
 LOG = BASE / "cli-update.log"
 os.umask(0o077)
@@ -67,6 +76,8 @@ def check_app_server(path):
 
 
 def update_codex():
+    if not NPM.is_file():
+        return
     raw = run([str(NPM), "view", "@openai/codex", "version", "--json"], timeout=60).stdout
     version = json.loads(raw)
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -107,8 +118,10 @@ def update_codex():
 def link_codex_command():
     # Make the terminal `codex` follow the hub release. ~/.local/bin precedes
     # /opt/homebrew/bin on PATH, whose root-owned npm copy cannot self-update.
-    link = CLAUDE.parent / "codex"
     target = CURRENT / "node_modules/.bin/codex"
+    if not target.is_file():
+        return
+    link = CLAUDE.parent / "codex"
     if link.is_symlink() and os.readlink(link) == str(target):
         return
     if link.exists() and not link.is_symlink():
@@ -161,6 +174,71 @@ def sync_claude_header_version():
     log(f"Proxy Claude version set to {match.group(1)}")
 
 
+def update_antigravity():
+    # Update the direct-managed Antigravity CLI (macOS arm64) every 30 minutes
+    # alongside Codex and Claude, verifying host, SHA-512, and --version.
+    if not (ANTIGRAVITY_BASE / "managed-by-update-ai-clis").is_file():
+        return
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return
+    with urllib.request.urlopen(ANTIGRAVITY_MANIFEST_URL, timeout=30) as response:
+        manifest = json.load(response)
+    version = manifest.get("version", "")
+    url = manifest.get("url", "")
+    expected_sha = manifest.get("sha512", "")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise RuntimeError("antigravity manifest returned an invalid version")
+    if not url.startswith(ANTIGRAVITY_DOWNLOAD_PREFIX):
+        raise RuntimeError("antigravity manifest download host not allowed")
+    if not re.fullmatch(r"[0-9a-f]{128}", expected_sha):
+        raise RuntimeError("antigravity manifest returned an invalid sha512")
+    target = ANTIGRAVITY_BASE / version / "antigravity"
+    current_link = ANTIGRAVITY_BASE / "current"
+    current = current_link.resolve().name if current_link.exists() else None
+    if current == version and target.is_file():
+        log(f"Antigravity already current: {version}")
+        return
+    if not target.is_file():
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=ANTIGRAVITY_BASE) as tmp:
+            tgz = Path(tmp) / "cli.tar.gz"
+            with urllib.request.urlopen(url, timeout=600) as response, tgz.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            if hashlib.sha512(tgz.read_bytes()).hexdigest() != expected_sha:
+                raise RuntimeError("antigravity archive sha512 mismatch")
+            extracted = Path(tmp) / "x"
+            extracted.mkdir()
+            run(["/usr/bin/tar", "-xzf", str(tgz), "-C", str(extracted)], timeout=120)
+            exe = next((p for p in extracted.rglob("antigravity") if p.is_file()), None)
+            if exe is None:
+                raise RuntimeError("antigravity executable missing from archive")
+            exe.chmod(0o755)
+            check_env = {**ENV, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+            subprocess.run([str(exe), "--version"], env=check_env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=30, check=True)
+            (ANTIGRAVITY_BASE / version).mkdir(parents=True, exist_ok=True)
+            os.replace(exe, target)
+    temporary = ANTIGRAVITY_BASE / f".current-{os.getpid()}"
+    try:
+        temporary.symlink_to(version, target_is_directory=True)
+        os.replace(temporary, current_link)
+    finally:
+        temporary.unlink(missing_ok=True)
+    if not ANTIGRAVITY_WRAPPER.exists():
+        ANTIGRAVITY_WRAPPER.write_text(
+            '#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "$HOME/.local/share/antigravity-cli/current/antigravity" "$@"\n',
+            encoding="utf-8",
+        )
+        ANTIGRAVITY_WRAPPER.chmod(0o755)
+    # Keep the two newest releases for rollback.
+    releases = sorted(
+        (p for p in ANTIGRAVITY_BASE.iterdir() if p.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", p.name)),
+        key=lambda p: tuple(int(part) for part in p.name.split(".")),
+    )
+    for stale in releases[:-2]:
+        shutil.rmtree(stale)
+    log(f"Antigravity updated: {current} -> {version}")
+
+
 def main():
     BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (BASE / "cli-update.lock").open("a") as lock:
@@ -171,7 +249,8 @@ def main():
         failures = 0
         for name, fn in (("Codex", update_codex), ("Codex command", link_codex_command),
                          ("Claude", update_claude),
-                         ("Proxy Claude version", sync_claude_header_version)):
+                         ("Proxy Claude version", sync_claude_header_version),
+                         ("Antigravity", update_antigravity)):
             try:
                 fn()
             except Exception as exc:
@@ -187,9 +266,18 @@ def main():
                 elif isinstance(exc, subprocess.TimeoutExpired):
                     detail += f": {Path(str(exc.cmd[0])).name} timed out"
                 log(f"{name} update check failed: {detail}")
-        # Add Codex models the upstream proxy catalog has not listed yet.
+        # Add Claude, Codex, and Antigravity models the upstream catalog lags behind.
         try:
-            run(["/usr/bin/python3", str(BASE / "scripts/sync-model-catalogs.py")], timeout=120)
+            here = Path(__file__).resolve().parent
+            sync_script = here / "scripts/sync-model-catalogs.py"
+            if not sync_script.is_file():
+                sync_script = here / "sync-model-catalogs.py"
+            if not sync_script.is_file():
+                sync_script = BASE / "scripts/sync-model-catalogs.py"
+            output = run(["/usr/bin/python3", str(sync_script)], timeout=120).stdout
+            for line in output.splitlines():
+                if line.startswith("Latest models: "):
+                    log(line)
         except Exception as exc:
             failures += 1
             log(f"Model catalog sync failed: {type(exc).__name__}")
