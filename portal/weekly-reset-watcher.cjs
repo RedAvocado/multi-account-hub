@@ -23,6 +23,21 @@ function weeklyWindow(windows) {
     (window.label === '1w' || window.durationSeconds === 604800)) || null;
 }
 
+// Names team accounts by email and personal ones only by owner.
+function accountLabel({directory, authDir, id, provider}) {
+  const name = PROVIDERS[provider] || 'AI';
+  let policy, email;
+  try { policy = JSON.parse(fs.readFileSync(path.join(directory, 'account-ownership.json'), 'utf8')).accounts?.[id]; } catch (_) {}
+  if (policy?.visibility !== 'team') {
+    const owner = clean(policy?.owner, 41);
+    return `Personal ${name} account${owner ? ` (owner: ${owner})` : ''}`;
+  }
+  try {
+    if (path.basename(id) === id) email = JSON.parse(fs.readFileSync(path.join(authDir, id), 'utf8')).email;
+  } catch (_) {}
+  return `${name}: ${clean(email, 254) || 'shared account'}`;
+}
+
 function createWeeklyResetWatcher({directory, authDir, enqueue, now = Date.now, zone = 'America/Denver',
   notifyHour = 9, threshold = THRESHOLD, lead = LEAD}) {
   const parts = time => Object.fromEntries(new Intl.DateTimeFormat('en-US', {timeZone: zone,
@@ -49,19 +64,6 @@ function createWeeklyResetWatcher({directory, authDir, enqueue, now = Date.now, 
       fs.renameSync(temporary, stateFile);
     } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
-  function label(id, provider) {
-    const name = PROVIDERS[provider] || 'AI';
-    let policy, email;
-    try { policy = JSON.parse(fs.readFileSync(path.join(directory, 'account-ownership.json'), 'utf8')).accounts?.[id]; } catch (_) {}
-    if (policy?.visibility !== 'team') {
-      const owner = clean(policy?.owner, 41);
-      return `Personal ${name} account${owner ? ` (owner: ${owner})` : ''}`;
-    }
-    try {
-      if (path.basename(id) === id) email = JSON.parse(fs.readFileSync(path.join(authDir, id), 'utf8')).email;
-    } catch (_) {}
-    return `${name}: ${clean(email, 254) || 'shared account'}`;
-  }
   // Called with each routing usage snapshot (about once a minute).
   function observe(snapshot) {
     const time = now(), today = localDay(time), due = [];
@@ -81,7 +83,7 @@ function createWeeklyResetWatcher({directory, authDir, enqueue, now = Date.now, 
     for (const [key, sentAt] of Object.entries(state.sent)) if (time - sentAt > RETENTION) delete state.sent[key];
     if (!due.length) return 0;
     due.sort((a, b) => a.resetsAt - b.resetsAt);
-    let lines = due.map(entry => `• ${label(entry.id, entry.provider)}: resets today at ${clock(entry.resetsAt)}, ` +
+    let lines = due.map(entry => `• ${accountLabel({directory, authDir, id: entry.id, provider: entry.provider})}: resets today at ${clock(entry.resetsAt)}, ` +
       `${Math.floor(entry.remaining)}% of the weekly limit still unused`);
     // Discord notifications are limited to 1900 characters.
     while (lines.join('\n').length > 1600) lines = [...lines.slice(0, -2), `• …and ${due.length - lines.length + 2} more`];
@@ -96,4 +98,4 @@ function createWeeklyResetWatcher({directory, authDir, enqueue, now = Date.now, 
   return {observe};
 }
 
-module.exports = {createWeeklyResetWatcher, weeklyWindow, THRESHOLD};
+module.exports = {createWeeklyResetWatcher, accountLabel, weeklyWindow, THRESHOLD};

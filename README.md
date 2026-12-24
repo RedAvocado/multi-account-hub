@@ -170,6 +170,13 @@ If the provider has nothing to reset, the credit can still expire unused.
 Only a confirmed successful reset followed by verified usable quota clears a
 routing cooldown. This service never buys credits or interrupts model streams.
 
+Discord also gets a notice each time a connected account's weekly or monthly
+limit resets: on schedule, through a banked reset, or early by the provider. It
+names the account and gives the percentage left just before the reset, the
+percentage left now and the next reset time. Two readings must agree, so it
+arrives a minute or more after the reset. Five-hour windows are not announced.
+Baselines are kept in `usage-reset-watcher.json`.
+
 The website's Usage section shows quota percentage points burned per ten
 minutes (averaged over the last 30 minutes), per hour (last hour), and per day
 (last 24 hours). Each account uses its longest general quota window so overlapping

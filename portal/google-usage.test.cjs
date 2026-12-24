@@ -191,3 +191,12 @@ test('Gemini limits match Google\'s CLI: the daily pool only, production only wh
   clock += 120000;
   assert.deepEqual(await read(), [[['5h', 94], ['1w', 31]], false]);
 });
+
+test('a window slightly over full after an early reset reads as 100%', () => {
+  const at = Date.parse('2026-12-24T23:22:00Z');
+  const read = remainingFraction => parseGoogle({models: [], summaries: [{groups: [{buckets: [
+    {bucketId: 'gemini-weekly', window: 'weekly', remainingFraction, resetTime: '2026-12-25T22:28:30Z'}]}]}]}, at).windows;
+  assert.equal(read(1.0013407)[0].remaining, 100);
+  assert.equal(read(1.0013407)[0].resetsAt, '2026-12-25T22:28:30.000Z');
+  assert.deepEqual(read(95), []);
+});

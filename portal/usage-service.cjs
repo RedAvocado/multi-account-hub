@@ -162,7 +162,8 @@ function parseClaude(body, {precise = false} = {}) {
 // by every Gemini model in fetchAvailableModels. Claude and GPT buckets on
 // Google accounts are not served by the hub, so they are ignored.
 function googleFraction(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+  // After an early reset Google can report slightly more than a full window.
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 2 ? Math.min(value, 1) : null;
 }
 function googleWindow(label, seconds, fraction, resetTime, at) {
   // A full, unused rolling window reports "now + window" as its reset.

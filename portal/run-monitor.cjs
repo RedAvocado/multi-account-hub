@@ -13,6 +13,7 @@ const {createResetCreditWatcher}=require('./reset-credit-watcher.cjs');
 const {createCreditUsageWatcher}=require('./credit-usage-watcher.cjs');
 const {createPlanChangeWatcher}=require('./plan-change-watcher.cjs');
 const {createWeeklyResetWatcher}=require('./weekly-reset-watcher.cjs');
+const {createUsageResetWatcher}=require('./usage-reset-watcher.cjs');
 process.umask(0o077);
 const directory=path.join(process.env.HOME,'.local/share/cliproxy-hub');
 const authDir=path.join(process.env.HOME,'.cli-proxy-api');
@@ -37,10 +38,16 @@ let weeklyResetWatcher;
 try {
   weeklyResetWatcher=createWeeklyResetWatcher({directory,authDir,enqueue:monitor.enqueue});
 } catch (_) {console.error('Weekly reset watcher could not start; check weekly-reset-watcher.json.');}
+// Tell the team whenever a weekly limit resets, with what was left before it.
+let usageResetWatcher;
+try {
+  usageResetWatcher=createUsageResetWatcher({directory,authDir,enqueue:monitor.enqueue});
+} catch (_) {console.error('Usage reset watcher could not start; check usage-reset-watcher.json.');}
 const routingUsage=createRoutingUsage({directory,history:createUsageHistory({directory}),usage,
   onSnapshot(snapshot) {
     try {creditWatcher?.observe(snapshot);} catch (_) {}
     try {weeklyResetWatcher?.observe(snapshot);} catch (_) {}
+    try {usageResetWatcher?.observe(snapshot);} catch (_) {}
   }});
 const planWatcher=createPlanChangeWatcher({directory,usage:planUsage,enqueue:monitor.enqueue,accountLabel:monitor.accountLabel});
 const claudePolicy=createClaudeExtraUsagePolicy({directory,authDir});
