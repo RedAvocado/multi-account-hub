@@ -1,5 +1,5 @@
 diff --git a/go.mod b/go.mod
-index 2e159d4..20b43b7 100644
+index 2e159d4..4590b64 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,11 +1,13 @@
@@ -13,17 +13,17 @@ index 2e159d4..20b43b7 100644
  	gopkg.in/yaml.v3 v3.0.1
  )
  
-+require github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
++require github.com/MoeForge/moego v0.1.0-alpha.6 // indirect
 +
  // Build against the CLIProxyAPI source checkout matching the deployed image.
  replace github.com/router-for-me/CLIProxyAPI/v8 => ../CLIProxyAPI
 diff --git a/go.sum b/go.sum
-index a62c313..b6ea9b9 100644
+index a62c313..3b5f482 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -1,3 +1,5 @@
-+github.com/MoeForge/moego v0.1.0-alpha.5 h1:/pFyEhm0GYdOGfwawNjzLx+DoDQVoCI0dLsu8Sbpac8=
-+github.com/MoeForge/moego v0.1.0-alpha.5/go.mod h1:SBNiQjCpWC3IEBMKFBOwOyhhQ3jywMrISqCwJTdr4aA=
++github.com/MoeForge/moego v0.1.0-alpha.6 h1:2LS6DA8BJCEyulGDmWO9JtoMJgogiLLI2jGL9ANBe0Y=
++github.com/MoeForge/moego v0.1.0-alpha.6/go.mod h1:SBNiQjCpWC3IEBMKFBOwOyhhQ3jywMrISqCwJTdr4aA=
  gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
  gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
  gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=

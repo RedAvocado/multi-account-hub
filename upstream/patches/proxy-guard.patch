@@ -11,10 +11,10 @@ index 5a497729..0650bc3b 100644
  	applyClaudeToolSearchConfig(cfg)
  	// Initialize management handler
 diff --git a/internal/api/server_reload.go b/internal/api/server_reload.go
-index dc18d900..eaef8ae7 100644
+index aa814b68..4be1edb5 100644
 --- a/internal/api/server_reload.go
 +++ b/internal/api/server_reload.go
-@@ -119,6 +119,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
+@@ -120,6 +120,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
  	if oldCfg == nil || oldCfg.TransientErrorCooldownSeconds != cfg.TransientErrorCooldownSeconds {
  		auth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
  	}
@@ -25,7 +25,7 @@ index dc18d900..eaef8ae7 100644
  	if oldCfg != nil && oldCfg.DisableImageGeneration != cfg.DisableImageGeneration {
  		log.Infof("disable-image-generation updated: %v -> %v", oldCfg.DisableImageGeneration, cfg.DisableImageGeneration)
 diff --git a/internal/config/config.go b/internal/config/config.go
-index c263dbe1..744d64f6 100644
+index f8574c8c..6ed4fb68 100644
 --- a/internal/config/config.go
 +++ b/internal/config/config.go
 @@ -127,6 +127,11 @@ type Config struct {
@@ -41,34 +41,34 @@ index c263dbe1..744d64f6 100644
  	// QuotaExceeded defines the behavior when a quota is exceeded.
  	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`
 diff --git a/internal/config/config_v8.go b/internal/config/config_v8.go
-index 61d24b85..30bc02c6 100644
+index 9252ccf2..36c78036 100644
 --- a/internal/config/config_v8.go
 +++ b/internal/config/config_v8.go
-@@ -84,6 +84,7 @@ func buildV8Paths() []configPath {
+@@ -126,6 +126,7 @@ func buildV8Paths() []configPath {
  		{"force-model-prefix", "routing.force-model-prefix"},
  		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
  		{"max-retry-interval", "routing.retry.max-retry-interval"},
 +		{"overload-hold-seconds", "routing.retry.overload-hold-seconds"},
  		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
  		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
- 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
+ 		{"cooldown-status-code", "routing.cooldown.status-code"},
 diff --git a/internal/config/parse.go b/internal/config/parse.go
-index a4b72428..c40515d8 100644
+index 69eecf84..e80bf5f2 100644
 --- a/internal/config/parse.go
 +++ b/internal/config/parse.go
-@@ -72,6 +72,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
- 	cfg.DisableCooling = false
+@@ -73,6 +73,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
  	cfg.SaveCooldownStatus = false
  	cfg.TransientErrorCooldownSeconds = 0
+ 	cfg.CooldownStatusCode = 0
 +	cfg.OverloadHoldSeconds = 0
  	cfg.DisableImageGeneration = DisableImageGenerationOff
  	cfg.WebsocketAuth = true
  	cfg.Pprof.Enable = false
 diff --git a/internal/runtime/executor/codex_executor_terminal.go b/internal/runtime/executor/codex_executor_terminal.go
-index d70c1e38..971d8821 100644
+index 79608088..693279d1 100644
 --- a/internal/runtime/executor/codex_executor_terminal.go
 +++ b/internal/runtime/executor/codex_executor_terminal.go
-@@ -473,7 +473,7 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
+@@ -475,7 +475,7 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
  		if candidate == "" {
  			continue
  		}
@@ -77,7 +77,7 @@ index d70c1e38..971d8821 100644
  			return true
  		}
  		hasOtherCode = true
-@@ -511,6 +511,18 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
+@@ -513,6 +513,18 @@ func isCodexTurnRateLimitError(errorBody []byte) bool {
  	return false
  }
  
@@ -96,7 +96,7 @@ index d70c1e38..971d8821 100644
  // codexErrorCodeOf returns the dedicated error code across the layouts the
  // Codex upstream uses.
  func codexErrorCodeOf(errorBody []byte) string {
-@@ -529,7 +541,7 @@ func codexErrorCodeOf(errorBody []byte) string {
+@@ -531,7 +543,7 @@ func codexErrorCodeOf(errorBody []byte) string {
  // rate_limit_exceeded rejection is never downgraded by message text.
  func isCodexTransientCapacityError(errorBody []byte) bool {
  	if code := codexErrorCodeOf(errorBody); code != "" &&
@@ -150,10 +150,10 @@ index 00000000..0879e009
 +	}
 +}
 diff --git a/internal/watcher/diff/config_diff.go b/internal/watcher/diff/config_diff.go
-index e54f2f91..fabbf582 100644
+index 1463885d..500d9500 100644
 --- a/internal/watcher/diff/config_diff.go
 +++ b/internal/watcher/diff/config_diff.go
-@@ -76,6 +76,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
+@@ -77,6 +77,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
  	if oldCfg.SaveCooldownStatus != newCfg.SaveCooldownStatus {
  		changes = append(changes, fmt.Sprintf("save-cooldown-status: %t -> %t", oldCfg.SaveCooldownStatus, newCfg.SaveCooldownStatus))
  	}
@@ -163,11 +163,365 @@ index e54f2f91..fabbf582 100644
  	if oldCfg.TransientErrorCooldownSeconds != newCfg.TransientErrorCooldownSeconds {
  		changes = append(changes, fmt.Sprintf("transient-error-cooldown-seconds: %d -> %d", oldCfg.TransientErrorCooldownSeconds, newCfg.TransientErrorCooldownSeconds))
  	}
+diff --git a/sdk/api/handlers/openai/hub_test_scheduler_test.go b/sdk/api/handlers/openai/hub_test_scheduler_test.go
+new file mode 100644
+index 00000000..1036a359
+--- /dev/null
++++ b/sdk/api/handlers/openai/hub_test_scheduler_test.go
+@@ -0,0 +1,15 @@
++package openai
++
++import (
++	"context"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// hubTestScheduler stands in for the hub account router, which this build
++// requires before any upstream request, and always picks one account.
++type hubTestScheduler struct{ authID string }
++
++func (s hubTestScheduler) PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
++	return pluginapi.SchedulerPickResponse{Handled: true, AuthID: s.authID}, true, nil
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_interrupt_test.go b/sdk/api/handlers/openai/openai_responses_interrupt_test.go
+index 6da9851f..a19998fb 100644
+--- a/sdk/api/handlers/openai/openai_responses_interrupt_test.go
++++ b/sdk/api/handlers/openai/openai_responses_interrupt_test.go
+@@ -354,6 +354,7 @@ func TestCompleteResponsesWebsocketLocalInterruptCancelsBeforeWritingIncomplete(
+ 		&responsesWebsocketWriter{},
+ 		timeline,
+ 		func(...any) { canceled = true },
++		nil,
+ 		[]byte(`{"type":"response.interrupt","response_id":"r-http"}`),
+ 		nil,
+ 		nil,
+@@ -450,6 +451,95 @@ func TestResponsesInterruptStopsHTTPUpstream(t *testing.T) {
+ 	}
+ }
+ 
++func TestResponsesLateHTTPInterruptDoesNotAffectNextTurn(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	var calls atomic.Int32
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		call := calls.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r%d\"}}\n\n", call)
++		if call == 1 {
++			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n")
++			return
++		}
++		w.(http.Flusher).Flush()
++		<-r.Context().Done()
++	}))
++	defer upstream.Close()
++
++	cfg := &config.Config{}
++	manager := coreauth.NewManager(nil, nil, nil)
++	manager.SetConfig(cfg)
++	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
++	const authID = "late-http-interrupt-auth"
++	manager.SetPluginScheduler(hubTestScheduler{authID: authID})
++	const model = "late-http-interrupt-model"
++	_, errRegister := manager.Register(context.Background(), &coreauth.Auth{
++		ID:         authID,
++		Provider:   "codex",
++		Status:     coreauth.StatusActive,
++		Attributes: map[string]string{"api_key": "test-key", "base_url": upstream.URL},
++	})
++	if errRegister != nil {
++		t.Fatal(errRegister)
++	}
++	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
++	defer registry.GetGlobalRegistry().UnregisterClient(authID)
++
++	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
++	router := gin.New()
++	router.GET("/v1/responses", handler.ResponsesWebsocket)
++	downstream := httptest.NewServer(router)
++	defer downstream.Close()
++	client, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(downstream.URL, "http")+"/v1/responses", nil)
++	if errDial != nil {
++		t.Fatal(errDial)
++	}
++	defer func() { _ = client.Close() }()
++	if errDeadline := client.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
++		t.Fatal(errDeadline)
++	}
++	send := func(payload string) {
++		t.Helper()
++		if errWrite := client.WriteMessage(websocket.TextMessage, []byte(payload)); errWrite != nil {
++			t.Fatal(errWrite)
++		}
++	}
++	expect := func(event, responseID string) {
++		t.Helper()
++		_, payload, errRead := client.ReadMessage()
++		if errRead != nil {
++			t.Fatal(errRead)
++		}
++		if ojson.GetBytesNoCopy(payload, "type").String() != event || ojson.GetBytesNoCopy(payload, "response.id").String() != responseID {
++			t.Fatalf("expected %s for %q, got %s", event, responseID, payload)
++		}
++	}
++
++	create := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[]}`, model)
++	const stale = `{"type":"response.interrupt","response_id":"r1"}`
++	send(create)
++	expect("response.created", "r1")
++	expect("response.completed", "r1")
++
++	send(stale)
++	send(create)
++	expect("response.created", "r2")
++	send(stale)
++	send(`{"type":"response.interrupt","response_id":"unknown"}`)
++	expect("error", "")
++	send(`{"type":"response.interrupt","response_id":"r2"}`)
++	expect("response.incomplete", "r2")
++
++	// A duplicate of a locally canceled response is harmless too. An unknown
++	// interrupt gives the reader an ordered event we can use to check for it.
++	send(`{"type":"response.interrupt","response_id":"r2"}`)
++	send(`{"type":"response.interrupt","response_id":"unknown"}`)
++	expect("error", "")
++	send(create)
++	expect("response.created", "r3")
++}
++
+ // TestResponsesInterruptUsesHomeSessionAuth verifies that a credential staged only
+ // on the Home execution session can still authorize response.interrupt.
+ func TestResponsesInterruptUsesHomeSessionAuth(t *testing.T) {
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_claimed_interrupt_test.go b/sdk/api/handlers/openai/openai_responses_websocket_claimed_interrupt_test.go
+index 5f19d03e..0cea64fe 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_claimed_interrupt_test.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_claimed_interrupt_test.go
+@@ -11,10 +11,11 @@ import (
+ func TestResponsesLocalInterruptRetainsClaimedFrameAfterEnd(t *testing.T) {
+ 	local := newResponsesLocalInterrupt()
+ 	local.begin(false)
++	local.reactivate("unknown")
+ 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
+ 		t.Fatal("frame was not claimed while active")
+ 	}
+-	local.deactivate()
++	local.finishResponse("")
+ 	local.end()
+ 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown-2"}`)) {
+ 		t.Fatal("frame claimed after end")
+@@ -41,10 +42,11 @@ func TestResponsesLocalInterruptRetainsClaimedFrameAfterEnd(t *testing.T) {
+ func TestResponsesLocalInterruptRejectsWhenQueueFull(t *testing.T) {
+ 	local := newResponsesLocalInterrupt()
+ 	local.begin(false)
++	local.reactivate("first")
+ 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"first"}`)) {
+ 		t.Fatal("first frame was not claimed")
+ 	}
+-	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"second"}`)) {
++	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"first"}`)) {
+ 		t.Fatal("second frame claimed while queue was full")
+ 	}
+ 	frame := local.takeClaimed()
+@@ -64,12 +66,27 @@ func TestResponsesLocalInterruptRejectsWhenQueueFull(t *testing.T) {
+ func TestResponsesLocalInterruptWebsocketOwnershipIsAtomic(t *testing.T) {
+ 	local := newResponsesLocalInterrupt()
+ 	local.begin(true)
++	local.reactivate("r1")
+ 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"r1"}`)) {
+ 		t.Fatal("frame claimed for a websocket-owned turn")
+ 	}
+ 	local.endWebsocketTurn()
+ 	local.begin(false)
++	local.reactivate("r1")
+ 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"r1"}`)) {
+ 		t.Fatal("frame not claimed for an HTTP turn")
+ 	}
+ }
++
++func TestResponsesLocalInterruptRequiresActiveResponseID(t *testing.T) {
++	local := newResponsesLocalInterrupt()
++	local.begin(false)
++	frame := []byte(`{"type":"response.interrupt","response_id":"r1"}`)
++	if local.deliver(frame) {
++		t.Fatal("frame was claimed before the response ID was known")
++	}
++	local.reactivate("r2")
++	if local.deliver(frame) {
++		t.Fatal("frame for a different response was claimed")
++	}
++}
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket_forward.go b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
-index 03569e4e..43482355 100644
+index 42ae36bf..7a84431f 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket_forward.go
 +++ b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
-@@ -984,6 +984,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
+@@ -77,6 +77,17 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 			opts.onDownstreamCommit()
+ 		}
+ 	}
++	rejectClaimedInterrupt := func(payload []byte) error {
++		if opts.localInterrupt.wasTerminal(responseIDFromTopLevel(payload)) {
++			return nil
++		}
++		markDownstreamCommitted()
++		_, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
++			StatusCode: http.StatusBadRequest,
++			Error:      errors.New("no active response to interrupt"),
++		})
++		return errWrite
++	}
+ 	if opts.localInterrupt != nil {
+ 		websocketOwned := opts.websocketOwned != nil && opts.websocketOwned()
+ 		opts.localInterrupt.begin(websocketOwned)
+@@ -86,18 +97,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 		defer func() {
+ 			opts.localInterrupt.end()
+ 			// The reader may have claimed a frame in the gap between the
+-			// last loop iteration and this return. It already logged the
+-			// frame as locally handled, so answer it here instead of
+-			// dropping it; otherwise the client waits for a reply that
+-			// never comes. Frames claimed while the socket or request is
+-			// already gone need no answer.
++			// last loop iteration and this return. Reject it if its
++			// response never reached a terminal event.
+ 			if c.Request.Context().Err() == nil {
+ 				if claimed := opts.localInterrupt.takeClaimed(); claimed != nil {
+-					markDownstreamCommitted()
+-					_, _ = writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
+-						StatusCode: http.StatusBadRequest,
+-						Error:      errors.New("no active response to interrupt"),
+-					})
++					_ = rejectClaimedInterrupt(claimed)
+ 				}
+ 			}
+ 		}()
+@@ -198,21 +202,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 		select {
+ 		case interruptPayload := <-localFrames:
+ 			if turnEnded {
+-				// The frame was claimed before the terminal payload landed, so
+-				// the reader already told the client it was handled locally.
+-				// The response is over: reject instead of fabricating an
+-				// incomplete event, and keep waiting for the turn to drain.
+-				if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
+-					StatusCode: http.StatusBadRequest,
+-					Error:      errors.New("no active response to interrupt"),
+-				}); errWrite != nil {
++				if errWrite := rejectClaimedInterrupt(interruptPayload); errWrite != nil {
+ 					cancel(errWrite)
+ 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+ 				}
+ 				continue
+ 			}
+ 			markDownstreamCommitted()
+-			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
++			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, opts.localInterrupt, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
+ 		case <-c.Request.Context().Done():
+ 			return handleContextDone()
+ 		case errMsg, ok := <-errs:
+@@ -271,21 +268,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 
+ 			receivedDataChunkSeq++
+ 			// A queued local interrupt belongs to an in-flight HTTP turn:
+-			// consume it before forwarding more upstream payload. Once the
+-			// turn ended the frame can only be stale, so reject it.
++			// consume it before forwarding more upstream payload.
+ 			if opts.localInterrupt != nil {
+ 				if interruptPayload := opts.localInterrupt.takeClaimed(); interruptPayload != nil {
+ 					if !turnEnded {
+ 						markDownstreamCommitted()
+-						return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
++						return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, opts.localInterrupt, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
+ 					}
+-					// The response is over: reject instead of fabricating an
+-					// incomplete event, then keep forwarding this chunk.
+-					markDownstreamCommitted()
+-					if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
+-						StatusCode: http.StatusBadRequest,
+-						Error:      errors.New("no active response to interrupt"),
+-					}); errWrite != nil {
++					if errWrite := rejectClaimedInterrupt(interruptPayload); errWrite != nil {
+ 						cancel(errWrite)
+ 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+ 					}
+@@ -306,7 +296,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 					completed = false
+ 					turnEnded = false
+ 					if opts.localInterrupt != nil {
+-						opts.localInterrupt.reactivate()
++						opts.localInterrupt.reactivate(responseCompletedIDFromPayload(payloads[i]))
+ 					}
+ 					outputItemsByIndex = make(map[int64][]byte)
+ 					outputItemsFallback = nil
+@@ -323,6 +313,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 				}
+ 				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payloads[i])
+ 				var payloadErrMsg *interfaces.ErrorMessage
++				var terminalResponseID string
+ 				// In Codex duplex mode the executor owns connection termination:
+ 				// payload errors after response.created are recoverable events;
+ 				// StreamChunk.Err still arrives through errs and closes the socket.
+@@ -366,6 +357,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 					}
+ 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
+ 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
++					terminalResponseID = completedResponseID
+ 				} else if eventType == "response.failed" {
+ 					// A failed response ends the turn without a completion
+ 					// identity; only its local-interrupt window closes.
+@@ -390,6 +382,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 						}
+ 					} else {
+ 						turnEnded = true
++						terminalResponseID = responseCompletedIDFromPayload(payloads[i])
++						if terminalResponseID == "" {
++							terminalResponseID = strings.Clone(responseIDFromTopLevel(payloads[i]))
++						}
+ 					}
+ 				}
+ 				markAPIResponseTimestamp(c)
+@@ -429,13 +425,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+ 				// 	websocketPayloadPreview(payloads[i]),
+ 				// )
+ 				if turnEnded && opts.localInterrupt != nil && opts.localInterrupt.isActive() {
+-					// Stop claiming local interrupts before the client can see
+-					// the terminal event; a later frame is then rejected by
+-					// the reader instead of being answered or dropped here.
+-					// The isActive guard keeps multi-payload chunks from
+-					// toggling the state back off after response.created
+-					// reactivated it.
+-					opts.localInterrupt.deactivate()
++					if eventType == wsEventTypeError {
++						opts.localInterrupt.stopClaims()
++					} else {
++						opts.localInterrupt.finishResponse(terminalResponseID)
++					}
+ 				}
+ 				markDownstreamCommitted()
+ 				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
+@@ -464,12 +458,13 @@ func completeResponsesWebsocketLocalInterrupt(
+ 	writer *responsesWebsocketWriter,
+ 	wsTimelineLog websocketTimelineAppender,
+ 	cancel handlers.APIHandlerCancelFunc,
++	local *responsesLocalInterrupt,
+ 	payload []byte,
+ 	outputItemsByIndex map[int64][]byte,
+ 	outputItemsFallback [][]byte,
+ 	pendingToolCallIDs map[string]struct{},
+ ) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+-	responseID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response_id").String()))
++	responseID := strings.Clone(responseIDFromTopLevel(payload))
+ 	output := responseCompletedOutputFromPayload([]byte(`{"response":{"output":[]}}`), outputItemsByIndex, outputItemsFallback)
+ 	incompleteDoc := ojson.NewDoc([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}`))
+ 	if errSet := incompleteDoc.Set("response.id", responseID); errSet != nil {
+@@ -480,6 +475,7 @@ func completeResponsesWebsocketLocalInterrupt(
+ 		cancel(errSet)
+ 		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errSet
+ 	}
++	local.finishResponse(responseID)
+ 	cancel(context.Canceled)
+ 	if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, incompleteDoc.Bytes(), time.Now()); errWrite != nil {
+ 		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+@@ -1055,6 +1051,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
  			status = http.StatusTooManyRequests
  			errText = http.StatusText(status)
  		}
@@ -182,12 +536,238 @@ index 03569e4e..43482355 100644
  		if errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
  			errText = errMsg.Error.Error()
  		}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_input.go b/sdk/api/handlers/openai/openai_responses_websocket_input.go
+index b9d020c0..f9eb3191 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_input.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_input.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -20,10 +21,12 @@ import (
+ 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+ )
+ 
++const responsesLocalTerminalHistorySize = 32
++
+ // responsesLocalInterrupt cancels an in-flight HTTP turn. A websocket upstream
+ // does not use it; that interrupt is written to the existing socket instead.
+-// A claimed frame is never silently dropped: the forward loop consumes it, or
+-// deliver returns false so the reader answers the interrupt itself.
++// The forward loop consumes claimed frames; the reader handles frames that
++// cannot be queued.
+ //
+ // wsTurnActive is the socket-scoped ownership gate: while the current turn
+ // runs on an upstream websocket, no frame may claim the local path at all,
+@@ -33,6 +36,9 @@ type responsesLocalInterrupt struct {
+ 	mu           sync.Mutex
+ 	active       bool
+ 	wsTurnActive bool
++	responseID   string
++	terminalIDs  [responsesLocalTerminalHistorySize]string
++	nextTerminal int
+ 	frames       chan []byte
+ }
+ 
+@@ -50,17 +56,19 @@ func (s *responsesLocalInterrupt) begin(websocketOwned bool) {
+ 	s.mu.Lock()
+ 	s.active = true
+ 	s.wsTurnActive = websocketOwned
++	s.responseID = ""
+ 	s.mu.Unlock()
+ }
+ 
+ // reactivate reopens claims for the next response on the same turn (duplex),
+ // preserving the ownership recorded by begin.
+-func (s *responsesLocalInterrupt) reactivate() {
++func (s *responsesLocalInterrupt) reactivate(responseID string) {
+ 	if s == nil {
+ 		return
+ 	}
+ 	s.mu.Lock()
+ 	s.active = true
++	s.responseID = responseID
+ 	s.mu.Unlock()
+ }
+ 
+@@ -91,9 +99,32 @@ func (s *responsesLocalInterrupt) end() {
+ 	s.stopClaims()
+ }
+ 
+-// deactivate stops new claims once the turn completed.
+-func (s *responsesLocalInterrupt) deactivate() {
+-	s.stopClaims()
++// finishResponse stops claims and records the HTTP terminal ID before the
++// client can observe the terminal event. If the event omits the ID, use
++// the response already published on this turn.
++func (s *responsesLocalInterrupt) finishResponse(responseID string) {
++	if s == nil {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.active = false
++	if responseID == "" {
++		responseID = s.responseID
++	}
++	if responseID != "" && !s.wsTurnActive {
++		s.terminalIDs[s.nextTerminal] = responseID
++		s.nextTerminal = (s.nextTerminal + 1) % len(s.terminalIDs)
++	}
++}
++
++func (s *responsesLocalInterrupt) wasTerminal(responseID string) bool {
++	if s == nil || responseID == "" {
++		return false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return slices.Contains(s.terminalIDs[:], responseID)
+ }
+ 
+ // isActive reports whether new frames may still be claimed for the turn.
+@@ -113,9 +144,11 @@ func (s *responsesLocalInterrupt) deliver(payload []byte) bool {
+ 	if s == nil {
+ 		return false
+ 	}
++	responseID := responseIDFromTopLevel(payload)
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	if !s.active || s.wsTurnActive {
++	if !s.active || s.wsTurnActive || responseID == "" || s.responseID != responseID ||
++		slices.Contains(s.terminalIDs[:], responseID) {
+ 		return false
+ 	}
+ 	select {
+@@ -173,6 +206,11 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
+ 			// response_id, mode, and extension fields must reach upstream unchanged.
+ 			if json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "response.interrupt" {
+ 				appendResponsesInterruptDiagnostic(timeline, payload, "")
++				responseID := responseIDFromTopLevel(payload)
++				if local.wasTerminal(responseID) {
++					appendResponsesInterruptDiagnostic(timeline, payload, "already_terminal")
++					continue
++				}
+ 				errInterrupt := interrupt(payload)
+ 				switch {
+ 				case errInterrupt == nil:
+@@ -181,6 +219,10 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
+ 				case errors.Is(errInterrupt, cliproxyexecutor.ErrNoActiveUpstreamWebsocket) && local.deliver(payload):
+ 					appendResponsesInterruptDiagnostic(timeline, payload, "local_http")
+ 					continue
++				case local.wasTerminal(responseID):
++					// The response may have finished during the attempt to route the interrupt.
++					appendResponsesInterruptDiagnostic(timeline, payload, "already_terminal")
++					continue
+ 				default:
+ 					appendResponsesInterruptDiagnostic(timeline, payload, "rejected")
+ 					// The sanitized outcome replaces raw error logging here: errors
+@@ -230,9 +272,16 @@ func appendResponsesInterruptDiagnostic(timeline websocketTimelineAppender, payl
+ 	timeline.Append(event, data, time.Now())
+ }
+ 
+-func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocketInterrupt(ctx context.Context, sessionID string, payload []byte) error {
++func responseIDFromTopLevel(payload []byte) string {
+ 	responseID := ojson.GetBytesNoCopy(payload, "response_id")
+-	if responseID.Type != ojson.String || strings.TrimSpace(responseID.String()) == "" {
++	if responseID.Type != ojson.String {
++		return ""
++	}
++	return strings.TrimSpace(responseID.String())
++}
++
++func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocketInterrupt(ctx context.Context, sessionID string, payload []byte) error {
++	if responseIDFromTopLevel(payload) == "" {
+ 		return fmt.Errorf("response.interrupt requires response_id")
+ 	}
+ 	if h == nil || h.AuthManager == nil {
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_late_local_interrupt_test.go b/sdk/api/handlers/openai/openai_responses_websocket_late_local_interrupt_test.go
+index b2023287..5301fdb6 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_late_local_interrupt_test.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_late_local_interrupt_test.go
+@@ -26,20 +26,31 @@ import (
+ // deliver is attempted.
+ func TestForwardResponsesWebsocketRejectsLocalInterruptAfterCompletion(t *testing.T) {
+ 	testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t,
+-		`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`, wsEventTypeCompleted, true)
++		`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`, wsEventTypeCompleted, "", true)
+ }
+ 
+ func TestForwardResponsesWebsocketRejectsLocalInterruptAfterFailure(t *testing.T) {
+-	testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t,
+-		`{"type":"response.failed","response":{"id":"resp-1","status":"failed","output":[]}}`, "response.failed", false)
++	for _, tc := range []struct {
++		name      string
++		payload   string
++		createdID string
++	}{
++		{"nested_id", `{"type":"response.failed","response":{"id":"resp-1","status":"failed","output":[]}}`, ""},
++		{"top_level_id", `{"type":"response.failed","response_id":"resp-1"}`, ""},
++		{"inferred_id", `{"type":"response.failed","response":{"status":"failed"}}`, "resp-1"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t, tc.payload, "response.failed", tc.createdID, false)
++		})
++	}
+ }
+ 
+-func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.T, terminalPayload, terminalType string, wantCompleted bool) {
++func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.T, terminalPayload, terminalType, createdID string, wantCompleted bool) {
+ 	t.Helper()
+ 	gin.SetMode(gin.TestMode)
+ 
+ 	local := newResponsesLocalInterrupt()
+-	data := make(chan []byte, 1)
++	data := make(chan []byte, 2)
+ 	errCh := make(chan *interfaces.ErrorMessage)
+ 	var streamClosed atomic.Bool
+ 	closeStream := func() {
+@@ -50,6 +61,9 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
+ 	}
+ 	// Always end the forward turn, even on assertion failure.
+ 	defer closeStream()
++	if createdID != "" {
++		data <- fmt.Appendf(nil, `{"type":"response.created","response":{"id":%q}}`, createdID)
++	}
+ 	data <- []byte(terminalPayload)
+ 	serverErrCh := make(chan error, 1)
+ 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -126,6 +140,15 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
+ 		t.Fatal(errDeadline)
+ 	}
+ 
++	if createdID != "" {
++		_, created, errRead := conn.ReadMessage()
++		if errRead != nil {
++			t.Fatalf("read created message: %v", errRead)
++		}
++		if got := ojson.GetBytesNoCopy(created, "response.id").String(); got != createdID {
++			t.Fatalf("created response ID = %q, want %q", got, createdID)
++		}
++	}
+ 	_, payload, errRead := conn.ReadMessage()
+ 	if errRead != nil {
+ 		t.Fatalf("read terminal message: %v", errRead)
+@@ -135,6 +158,9 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
+ 	}
+ 
+ 	// The terminal event was already written, so no local interrupt may be taken.
++	if local.isActive() || !local.wasTerminal("resp-1") {
++		t.Fatal("terminal response was not retired before its event was written")
++	}
+ 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
+ 		t.Fatal("local interrupt accepted after terminal event was written downstream")
+ 	}
 diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
-index ea0b455b..dedb4600 100644
+index 78cc545a..13729cd8 100644
 --- a/sdk/cliproxy/auth/conductor_cooldown.go
 +++ b/sdk/cliproxy/auth/conductor_cooldown.go
-@@ -125,6 +125,40 @@ func transientRateLimitRetryAfter(now time.Time, retryAfter *time.Duration, disa
- 	return recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+@@ -186,6 +186,27 @@ func transientRateLimitRetryAfterWithPolicy(now time.Time, retryAfter *time.Dura
+ 	return transientRetryDeadline(now, retryAfter, disableCooling, seconds)
  }
  
 +func transientErrorCooldownCap() time.Duration {
@@ -198,58 +778,45 @@ index ea0b455b..dedb4600 100644
 +	return time.Duration(seconds) * time.Second
 +}
 +
-+// cappedTransientFailureRetryAfter resolves the cooldown for transient 408/5xx
-+// failures. When transient-error-cooldown-seconds is positive, it acts as an
-+// upper bound on upstream Retry-After hints so long overload backoffs (such as
-+// Codex's ~360s server_is_overloaded hint) cannot park every healthy account
-+// in the hub pool simultaneously.
-+func cappedTransientFailureRetryAfter(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
-+	if disableCooling {
-+		return time.Time{}
++// cappedTransientRetryDeadline (hub patch) resolves the cooldown for transient
++// 408/5xx failures. When transient-error-cooldown-seconds is positive, it also
++// caps upstream Retry-After hints so long overload backoffs (such as Codex's
++// ~360s server_is_overloaded hint) cannot park every healthy account in the
++// hub pool at the same time.
++func cappedTransientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCooling bool, seconds int) time.Time {
++	if seconds > 0 && retryAfter != nil && *retryAfter > time.Duration(seconds)*time.Second {
++		capped := time.Duration(seconds) * time.Second
++		retryAfter = &capped
 +	}
-+	seconds := transientErrorCooldownSeconds.Load()
-+	if seconds < 0 {
-+		return time.Time{}
-+	}
-+	if seconds > 0 {
-+		capDur := time.Duration(seconds) * time.Second
-+		if retryAfter != nil && *retryAfter > 0 && *retryAfter < capDur {
-+			return now.Add(*retryAfter)
-+		}
-+		return now.Add(capDur)
-+	}
-+	if retryAfter != nil && *retryAfter > 0 {
-+		return now.Add(*retryAfter)
-+	}
-+	return now.Add(transientErrorCooldown)
++	return transientRetryDeadline(now, retryAfter, disableCooling, seconds)
 +}
 +
  func recoverableFailureRetryAfterWithHint(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
- 	if disableCooling {
- 		return time.Time{}
-@@ -2693,7 +2727,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
- 								}
- 							}
- 						case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
--							state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
-+							state.NextRetryAfter = cappedTransientFailureRetryAfter(now, result.RetryAfter, disableCooling)
- 							state.Unavailable = !state.NextRetryAfter.IsZero()
- 						default:
- 							state.NextRetryAfter = recoverableFailureRetryAfter(now, disableCooling)
-@@ -5785,7 +5819,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
- 			auth.NextRetryAfter = next
- 		case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
- 			auth.StatusMessage = "transient upstream error"
--			auth.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
-+			auth.NextRetryAfter = cappedTransientFailureRetryAfter(now, retryAfter, disableCooling)
+ 	return transientRetryDeadline(now, retryAfter, disableCooling, int(transientErrorCooldownSeconds.Load()))
+ }
+@@ -3300,7 +3321,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
+ 						if isTransientCooldownStatus(statusCode) {
+ 							retryAfter = result.RetryAfter
+ 						}
+-						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
++						state.NextRetryAfter = cappedTransientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+ 						state.Unavailable = !state.NextRetryAfter.IsZero()
+ 					}
+ 					if !isQuotaCooldownResultError(result.Error) {
+@@ -6405,7 +6426,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
+ 			} else if auth.StatusMessage == "" {
+ 				auth.StatusMessage = "request failed"
+ 			}
+-			auth.NextRetryAfter = transientRetryDeadline(now, transientRetry, disableCooling, seconds)
++			auth.NextRetryAfter = cappedTransientRetryDeadline(now, transientRetry, disableCooling, seconds)
  			auth.Unavailable = !auth.NextRetryAfter.IsZero()
- 		default:
- 			if auth.StatusMessage == "" {
+ 		}
+ 	}
 diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
-index 1370b639..32d760fe 100644
+index a9951fea..c873b1f4 100644
 --- a/sdk/cliproxy/auth/conductor_execution.go
 +++ b/sdk/cliproxy/auth/conductor_execution.go
-@@ -485,7 +485,12 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
+@@ -508,7 +508,12 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
  		}
  		return resp, unwrapExecutionBoundaryError(errHome)
  	}
@@ -262,7 +829,7 @@ index 1370b639..32d760fe 100644
  	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
  
  	var lastErr error
-@@ -783,7 +788,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
+@@ -806,7 +811,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
  	if errCont != nil {
  		return nil, errCont
  	}
@@ -276,10 +843,10 @@ index 1370b639..32d760fe 100644
  
  	var lastErr error
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
-index c1937ef0..212ad392 100644
+index 66059d66..224a288d 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -33,6 +33,11 @@ func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
+@@ -74,12 +74,19 @@ func sessionBindingAdvisorFromContext(ctx context.Context) PluginSessionBindingA
  }
  
  func (m *Manager) hasPluginScheduler() bool {
@@ -291,8 +858,7 @@ index c1937ef0..212ad392 100644
  	if m == nil {
  		return false
  	}
-@@ -48,6 +53,8 @@ func (m *Manager) hasPluginScheduler() bool {
- 	return true
+ 	return isPluginSchedulerActive(m.snapshotPluginSchedulerRef())
  }
  
 +const hubRequireScheduler = true
@@ -300,7 +866,7 @@ index c1937ef0..212ad392 100644
  func pluginSchedulerWantsAcrossPriorities(scheduler PluginScheduler) bool {
  	if scheduler == nil {
  		return false
-@@ -2646,6 +2653,9 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
+@@ -2715,6 +2722,9 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
  func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
  	if m.HomeEnabled() {
  		clearSchedulerSelectionID(opts.Metadata)
@@ -310,7 +876,7 @@ index c1937ef0..212ad392 100644
  		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
  		return auth, exec, err
  	}
-@@ -2771,6 +2781,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+@@ -2844,6 +2854,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
  		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, effectiveTried, errPick)
  		return nil, nil, errPick
  	}
@@ -320,7 +886,7 @@ index c1937ef0..212ad392 100644
  	if !handled {
  		if len(excluded) > 0 {
  			candidates = filterAuthsExcluding(candidates, excluded)
-@@ -3020,6 +3033,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
+@@ -3140,6 +3153,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
  	opts.EnsureMetadata()
  	clearSchedulerSelectionID(opts.Metadata)
  	if m.HomeEnabled() {
@@ -330,7 +896,7 @@ index c1937ef0..212ad392 100644
  		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
  		return auth, exec, err
  	}
-@@ -3151,6 +3167,9 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
+@@ -3271,6 +3287,9 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
  func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
  	if m.HomeEnabled() {
  		clearSchedulerSelectionID(opts.Metadata)
@@ -340,7 +906,7 @@ index c1937ef0..212ad392 100644
  		return m.pickNextViaHome(ctx, model, opts, tried)
  	}
  	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
-@@ -3291,6 +3310,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+@@ -3415,6 +3434,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
  		m.warnLogAuthUnavailable(ctx, providers, model, opts, effectiveTried, errPick)
  		return nil, nil, "", errPick
  	}
@@ -350,7 +916,7 @@ index c1937ef0..212ad392 100644
  	if !handled {
  		if len(excluded) > 0 {
  			candidates = filterAuthsExcluding(candidates, excluded)
-@@ -3387,6 +3409,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
+@@ -3563,6 +3585,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
  	opts.EnsureMetadata()
  	clearSchedulerSelectionID(opts.Metadata)
  	if m.HomeEnabled() {
@@ -360,7 +926,7 @@ index c1937ef0..212ad392 100644
  		return m.pickNextViaHome(ctx, model, opts, tried)
  	}
  	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
-@@ -3397,6 +3422,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
+@@ -3573,6 +3598,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
  	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
  
  	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
@@ -370,7 +936,7 @@ index c1937ef0..212ad392 100644
  		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
  	}
  
-@@ -3749,6 +3777,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
+@@ -3925,6 +3953,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
  			return &poolRetryAfterError{cause: lastErr}
  		}
  		if snap.hasUnblocked {
@@ -382,7 +948,7 @@ index c1937ef0..212ad392 100644
  			return lastErr
  		}
  		deadline := snap.earliest
-@@ -3756,8 +3789,16 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
+@@ -3932,8 +3965,16 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
  			deadline = selectionCooldownDeadline
  		}
  		if deadline.IsZero() {
@@ -399,7 +965,7 @@ index c1937ef0..212ad392 100644
  		return &poolRetryAfterError{cause: lastErr, deadline: deadline}
  	default:
  		return lastErr
-@@ -3808,8 +3849,16 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
+@@ -3984,8 +4025,16 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
  				deadline = failedDeadline
  			}
  		}
@@ -1040,10 +1606,10 @@ index 00000000..3bb7cc34
 +}
 diff --git a/sdk/cliproxy/auth/hub_router_guard_test.go b/sdk/cliproxy/auth/hub_router_guard_test.go
 new file mode 100644
-index 00000000..bae085c2
+index 00000000..26ffcdce
 --- /dev/null
 +++ b/sdk/cliproxy/auth/hub_router_guard_test.go
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,168 @@
 +package auth
 +
 +import (
@@ -1155,26 +1721,21 @@ index 00000000..bae085c2
 +}
 +
 +func TestHubGuardCapsTransient5xxCooldownHint(t *testing.T) {
-+	prev := transientErrorCooldownSeconds.Load()
-+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prev) })
-+
 +	now := time.Now().UTC().Truncate(time.Second)
 +	longHint := 359 * time.Second
 +	shortHint := 2 * time.Second
 +
-+	transientErrorCooldownSeconds.Store(5)
-+	if got := cappedTransientFailureRetryAfter(now, &longHint, false); !got.Equal(now.Add(5 * time.Second)) {
++	if got := cappedTransientRetryDeadline(now, &longHint, false, 5); !got.Equal(now.Add(5 * time.Second)) {
 +		t.Fatalf("capped 359s hint = %v, want +5s (%v)", got.Sub(now), now.Add(5*time.Second))
 +	}
-+	if got := cappedTransientFailureRetryAfter(now, &shortHint, false); !got.Equal(now.Add(2 * time.Second)) {
++	if got := cappedTransientRetryDeadline(now, &shortHint, false, 5); !got.Equal(now.Add(2 * time.Second)) {
 +		t.Fatalf("short 2s hint = %v, want +2s", got.Sub(now))
 +	}
-+	if got := cappedTransientFailureRetryAfter(now, nil, false); !got.Equal(now.Add(5 * time.Second)) {
++	if got := cappedTransientRetryDeadline(now, nil, false, 5); !got.Equal(now.Add(5 * time.Second)) {
 +		t.Fatalf("nil hint = %v, want +5s", got.Sub(now))
 +	}
 +
-+	transientErrorCooldownSeconds.Store(0)
-+	if got := cappedTransientFailureRetryAfter(now, &longHint, false); !got.Equal(now.Add(longHint)) {
++	if got := cappedTransientRetryDeadline(now, &longHint, false, 0); !got.Equal(now.Add(longHint)) {
 +		t.Fatalf("uncapped default = %v, want +359s", got.Sub(now))
 +	}
 +}
@@ -1316,10 +1877,10 @@ index 00000000..d684d163
 +	return earliest.Sub(now), true
 +}
 diff --git a/sdk/cliproxy/service_auth.go b/sdk/cliproxy/service_auth.go
-index cdaa890e..41c2816a 100644
+index 8d03e3c3..be5235a1 100644
 --- a/sdk/cliproxy/service_auth.go
 +++ b/sdk/cliproxy/service_auth.go
-@@ -736,6 +736,7 @@ func (s *Service) applyRetryConfig(cfg *config.Config) {
+@@ -724,6 +724,7 @@ func (s *Service) applyRetryConfig(cfg *config.Config) {
  	maxInterval := time.Duration(cfg.MaxRetryInterval) * time.Second
  	s.coreManager.SetRetryConfig(cfg.RequestRetry, maxInterval, cfg.MaxRetryCredentials)
  	coreauth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
