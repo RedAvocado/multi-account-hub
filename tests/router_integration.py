@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 
 BASE = Path(__file__).resolve().parent.parent
+PROXY = Path(os.environ.get("HUB_TEST_PROXY") or BASE / "cliproxyapi-guarded")
 # The router plugin is a .dylib on macOS and a .so elsewhere; HUB_TEST_ROUTER names a build to test.
 ROUTER = Path(os.environ.get('HUB_TEST_ROUTER') or BASE / ('key-router-source/out/key-router.' + ('dylib' if sys.platform == 'darwin' else 'so')))
 
@@ -130,7 +131,7 @@ plugins:
           primary: ["id={owner_private_id}"]
 ''')
             startup_offset = (root / "server.log").stat().st_size
-            proc = subprocess.Popen([str(BASE / "cliproxyapi-guarded"), "-config", str(config), "-local-model"],
+            proc = subprocess.Popen([str(PROXY), "-config", str(config), "-local-model"],
                                     stdout=log, stderr=log)
             for _ in range(100):
                 if proc.poll() is not None:

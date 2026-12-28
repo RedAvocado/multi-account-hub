@@ -41,10 +41,10 @@ index f8574c8c..6ed4fb68 100644
  	// QuotaExceeded defines the behavior when a quota is exceeded.
  	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`
 diff --git a/internal/config/config_v8.go b/internal/config/config_v8.go
-index 9252ccf2..36c78036 100644
+index b968bc63..0a06d139 100644
 --- a/internal/config/config_v8.go
 +++ b/internal/config/config_v8.go
-@@ -126,6 +126,7 @@ func buildV8Paths() []configPath {
+@@ -127,6 +127,7 @@ func buildV8Paths() []configPath {
  		{"force-model-prefix", "routing.force-model-prefix"},
  		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
  		{"max-retry-interval", "routing.retry.max-retry-interval"},
@@ -64,6 +64,48 @@ index 69eecf84..e80bf5f2 100644
  	cfg.DisableImageGeneration = DisableImageGenerationOff
  	cfg.WebsocketAuth = true
  	cfg.Pprof.Enable = false
+diff --git a/internal/runtime/executor/claude_executor_compression_test.go b/internal/runtime/executor/claude_executor_compression_test.go
+index f44fd37c..99eeaef3 100644
+--- a/internal/runtime/executor/claude_executor_compression_test.go
++++ b/internal/runtime/executor/claude_executor_compression_test.go
+@@ -62,7 +62,13 @@ func TestClaudeUpstreamCompression_RejectionRetry(t *testing.T) {
+ 		status    int
+ 		errorJSON string
+ 		wantCalls int
++		large     bool
+ 	}{
++		{name: "large-415", status: 415, errorJSON: "content encoding unsupported", wantCalls: 2, large: true},
++		{name: "large-400-encoding", status: 400, errorJSON: "Unsupported Content-Encoding: gzip", wantCalls: 2, large: true},
++		{name: "large-400-malformed", status: 400, errorJSON: `{"error":`, wantCalls: 1, large: true},
++		{name: "large-429", status: 429, errorJSON: "rate limited", wantCalls: 1, large: true},
++		{name: "large-500", status: 500, errorJSON: "Unsupported Content-Encoding: gzip", wantCalls: 1, large: true},
+ 		{
+ 			name:      "415",
+ 			status:    http.StatusUnsupportedMediaType,
+@@ -108,6 +114,13 @@ func TestClaudeUpstreamCompression_RejectionRetry(t *testing.T) {
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			body := claudeCompressionPayload()
++			if tt.large {
++				doc := ojson.NewDoc(body)
++				if errSet := doc.Set("messages.0.content", strings.Repeat("synthetic tool output ", 16384)); errSet != nil {
++					t.Fatal(errSet)
++				}
++				body = doc.Bytes()
++			}
+ 			var recorded []claudeRecordedRequest
+ 			client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+ 				wire, errRead := io.ReadAll(req.Body)
+@@ -152,6 +165,9 @@ func TestClaudeUpstreamCompression_RejectionRetry(t *testing.T) {
+ 			if len(recorded) != tt.wantCalls || recorded[0].encoding != "gzip" {
+ 				t.Fatalf("calls=%d first encoding=%q, want %d starting with gzip", len(recorded), recorded[0].encoding, tt.wantCalls)
+ 			}
++			if !bytes.Equal(gunzipClaudeTestBody(t, recorded[0].body), body) {
++				t.Fatal("compressed request must preserve the exact plaintext body")
++			}
+ 			if tt.wantCalls == 1 && string(respBody) != tt.errorJSON {
+ 				t.Fatalf("non-retried rejection must reach the caller intact: %s", respBody)
+ 			}
 diff --git a/internal/runtime/executor/codex_executor_terminal.go b/internal/runtime/executor/codex_executor_terminal.go
 index 79608088..693279d1 100644
 --- a/internal/runtime/executor/codex_executor_terminal.go
@@ -149,6 +191,657 @@ index 00000000..0879e009
 +		t.Fatal("generic rate_limit_exceeded keeps its existing 429 handling")
 +	}
 +}
+diff --git a/internal/runtime/executor/helps/claude_large_gzip_test.go b/internal/runtime/executor/helps/claude_large_gzip_test.go
+new file mode 100644
+index 00000000..57c663b0
+--- /dev/null
++++ b/internal/runtime/executor/helps/claude_large_gzip_test.go
+@@ -0,0 +1,168 @@
++package helps
++
++import (
++	"bytes"
++	"compress/gzip"
++	"context"
++	"io"
++	"math/rand/v2"
++	"net/http"
++	"sync"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++)
++
++func claudeLargeFixture(size int, noisy bool) []byte {
++	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
++	const line = "The request finished successfully. Verified that the service returned a valid response. "
++	rng := rand.New(rand.NewPCG(12, 34))
++	text := make([]byte, size)
++	for i := range text {
++		if !noisy && i%160 < len(line) {
++			text[i] = line[i%160]
++		} else {
++			text[i] = alphabet[rng.Uint32()&63]
++		}
++	}
++	doc := ojson.NewDocString(`{"messages":[{"role":"user","content":""}]}`)
++	_ = doc.Set("messages.0.content", string(text[:size-doc.Len()]))
++	return doc.Bytes()
++}
++
++func TestClaudeLargeGzip(t *testing.T) {
++	cfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}
++	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, size := range []int{claudeFastGzipMin - 1, claudeFastGzipMin, 12 << 20} {
++		body := claudeLargeFixture(size, false)
++		original := bytes.Clone(body)
++		if len(body) != size {
++			t.Fatalf("fixture size %d, want %d", len(body), size)
++		}
++		encoded := CompressClaudeRequest(req, body, cfg)
++		if encoded == nil || encoded.ContentLength >= int64(size) || req.Header.Get("Content-Encoding") != "" {
++			t.Fatalf("expected smaller gzip clone at %d bytes", size)
++		}
++		reader, errReader := gzip.NewReader(encoded.Body)
++		if errReader != nil {
++			t.Fatal(errReader)
++		}
++		got, errRead := io.ReadAll(reader)
++		if errClose := reader.Close(); errRead != nil || errClose != nil || !bytes.Equal(got, original) || !bytes.Equal(body, original) {
++			t.Fatalf("failed round trip at %d bytes", size)
++		}
++	}
++}
++
++func TestClaudeLargeGzipBypass(t *testing.T) {
++	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}
++	body := claudeLargeFixture(claudeFastGzipMin, false)
++	ctx, cancel := context.WithCancel(req.Context())
++	cancel()
++	if CompressClaudeRequest(req.WithContext(ctx), body, cfg) != nil ||
++		CompressClaudeRequest(req, make([]byte, claudeFastGzipMax+1), cfg) != nil ||
++		CompressClaudeRequest(req, claudeLargeFixture(claudeFastGzipMin, true), cfg) != nil {
++		t.Fatal("cancelled, oversized and high entropy requests should all bypass gzip")
++	}
++	// Even if the sampled regions look attractive, require actual savings.
++	mixed := claudeLargeFixture(2<<20, true)
++	for i := 1; i <= 3; i++ {
++		copy(mixed[i*len(mixed)/4:], body[64:64+8192])
++	}
++	if CompressClaudeRequest(req, mixed, cfg) != nil {
++		t.Fatal("the complete body must meet the same savings threshold")
++	}
++	if len(claudeFastGzipSlots) != 0 {
++		t.Fatal("a bypass leaked an encoder slot")
++	}
++	for range cap(claudeFastGzipSlots) {
++		claudeFastGzipSlots <- struct{}{}
++		defer func() { <-claudeFastGzipSlots }()
++	}
++	if CompressClaudeRequest(req, body, cfg) != nil {
++		t.Fatal("full encoder slots must immediately bypass gzip")
++	}
++	if CompressClaudeRequest(req, body[:claudeFastGzipMin-1], cfg) == nil {
++		t.Fatal("large-body slots should not change small request compression")
++	}
++}
++
++func TestClaudeLargeGzipConcurrent(t *testing.T) {
++	cfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}
++	var wg sync.WaitGroup
++	for i := range 16 {
++		wg.Go(func() {
++			body := bytes.Repeat([]byte{byte('a' + i)}, claudeFastGzipMin)
++			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			if enc := CompressClaudeRequest(req, body, cfg); enc != nil {
++				r, errReader := gzip.NewReader(enc.Body)
++				if errReader != nil {
++					t.Error(errReader)
++					return
++				}
++				got, errRead := io.ReadAll(r)
++				if errClose := r.Close(); errRead != nil || errClose != nil || !bytes.Equal(got, body) {
++					t.Errorf("corrupt data in concurrent request %d", i)
++				}
++			}
++			if plain, errRead := io.ReadAll(req.Body); errRead != nil || !bytes.Equal(plain, body) {
++				t.Errorf("plaintext fallback changed in request %d", i)
++			}
++		})
++	}
++	wg.Wait()
++	if len(claudeFastGzipSlots) != 0 {
++		t.Fatal("a concurrent encoder leaked a slot")
++	}
++}
++
++// Compare request preparation only. No payloads, URLs or requests are sent.
++func BenchmarkClaudeLargeGzip(b *testing.B) {
++	for _, fixture := range []string{"structured", "high_entropy"} {
++		body := claudeLargeFixture(12<<20, fixture == "high_entropy")
++		req, err := http.NewRequestWithContext(b.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
++		if err != nil {
++			b.Fatal(err)
++		}
++		for _, mode := range []string{"plain", "prior", "candidate"} {
++			b.Run(fixture+"/"+mode, func(b *testing.B) {
++				cfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: mode != "plain"}}
++				b.ReportAllocs()
++				b.SetBytes(int64(len(body)))
++				wire := int64(len(body))
++				for b.Loop() {
++					if mode == "prior" {
++						// The previous encoder used default-level gzip from this pool.
++						w := claudeGzipWriterPool.Get().(*gzip.Writer)
++						var buf bytes.Buffer
++						w.Reset(&buf)
++						_, errWrite := w.Write(body)
++						if errClose := w.Close(); errWrite != nil || errClose != nil {
++							b.Fatal("gzip failed")
++						}
++						w.Reset(io.Discard)
++						claudeGzipWriterPool.Put(w)
++						wire = int64(min(buf.Len(), len(body)))
++					} else if enc := CompressClaudeRequest(req, body, cfg); enc != nil {
++						wire = enc.ContentLength
++					} else {
++						wire = int64(len(body))
++					}
++				}
++				b.ReportMetric(float64(wire), "wire-B/op")
++			})
++		}
++	}
++}
+diff --git a/internal/runtime/executor/helps/claude_request_gzip.go b/internal/runtime/executor/helps/claude_request_gzip.go
+index ef6b1cf4..ad5cb826 100644
+--- a/internal/runtime/executor/helps/claude_request_gzip.go
++++ b/internal/runtime/executor/helps/claude_request_gzip.go
+@@ -17,12 +17,49 @@ import (
+ // claudeGzipMinBytes matches the threshold Claude Code uses for its own gzip request bodies.
+ const claudeGzipMinBytes = 4096
+ 
++const (
++	claudeFastGzipMin = 256 << 10
++	claudeFastGzipMax = 32 << 20
++)
++
+ var claudeGzipWriterPool = sync.Pool{
+ 	New: func() any {
+ 		return gzip.NewWriter(io.Discard)
+ 	},
+ }
+ 
++// Bound concurrent large encodes. A busy proxy can send the original body
++// immediately instead of queuing requests behind unrelated conversations.
++var claudeFastGzipSlots = make(chan struct{}, 2)
++var claudeFastGzipWriterPool = sync.Pool{
++	New: func() any {
++		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
++		return w
++	},
++}
++
++// Probe three small regions away from the common JSON prefix. Image-heavy
++// requests can cost more to encode than their modest wire savings justify.
++func prepareClaudeLargeGzip(w *gzip.Writer, out *bytes.Buffer, body []byte) bool {
++	const sample = 8192
++	for i := 1; i <= 3; i++ {
++		start := i * len(body) / 4
++		if _, errWrite := w.Write(body[start : start+sample]); errWrite != nil {
++			return false
++		}
++	}
++	if w.Close() != nil || out.Len() >= 2*sample {
++		return false
++	}
++	// Reuse the same encoder and reserve a little above our estimate to
++	// avoid repeatedly copying a growing multi-megabyte output buffer.
++	estimate := int(int64(len(body)) * int64(out.Len()) / (3 * sample))
++	out.Reset()
++	out.Grow(estimate + estimate/8)
++	w.Reset(out)
++	return true
++}
++
+ func hasContentEncodingHeader(h http.Header) bool {
+ 	for key, values := range h {
+ 		if !strings.EqualFold(key, "Content-Encoding") {
+@@ -46,22 +83,38 @@ func CompressClaudeRequest(req *http.Request, body []byte, cfg *config.Config) *
+ 		hasContentEncodingHeader(req.Header) {
+ 		return nil
+ 	}
++	pool := &claudeGzipWriterPool
++	large := len(body) >= claudeFastGzipMin
++	if large {
++		if len(body) > claudeFastGzipMax || req.Context().Err() != nil {
++			return nil
++		}
++		select {
++		case claudeFastGzipSlots <- struct{}{}:
++			defer func() { <-claudeFastGzipSlots }()
++		default:
++			return nil
++		}
++		pool = &claudeFastGzipWriterPool
++	}
+ 	var compressed bytes.Buffer
+-	writer, _ := claudeGzipWriterPool.Get().(*gzip.Writer)
+-	if writer == nil {
+-		writer = gzip.NewWriter(&compressed)
+-	} else {
+-		writer.Reset(&compressed)
++	writer := pool.Get().(*gzip.Writer)
++	writer.Reset(&compressed)
++	defer func() {
++		writer.Reset(io.Discard)
++		pool.Put(writer)
++	}()
++	if large && !prepareClaudeLargeGzip(writer, &compressed, body) {
++		return nil
+ 	}
+ 	_, errWrite := writer.Write(body)
+ 	errClose := writer.Close()
+-	writer.Reset(io.Discard)
+ 	if errWrite != nil || errClose != nil {
+ 		return nil
+ 	}
+-	claudeGzipWriterPool.Put(writer)
+ 	compressedBytes := compressed.Bytes()
+-	if len(compressedBytes) >= len(body) {
++	// Some requests have less-compressible content outside the sample.
++	if len(compressedBytes) >= len(body) || (large && len(compressedBytes)*3 >= len(body)*2) {
+ 		return nil
+ 	}
+ 	compressedReq := req.Clone(req.Context())
+diff --git a/internal/runtime/executor/helps/hub_performance.go b/internal/runtime/executor/helps/hub_performance.go
+new file mode 100644
+index 00000000..80cf2a4c
+--- /dev/null
++++ b/internal/runtime/executor/helps/hub_performance.go
+@@ -0,0 +1,162 @@
++package helps
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
++	log "github.com/sirupsen/logrus"
++)
++
++// One optional five-minute summary per provider. No request or identity fields,
++// dynamic labels, request buffering or per-request log writes. The gateway sees
++// incremental WebSocket input, while this layer sees the outgoing HTTP body.
++var hubPerf = newHubPerformance(os.Getenv("HUB_PERF_AGGREGATES"))
++
++type hubTimes [8]uint64 // disjoint bins, inclusive upper bounds in milliseconds below
++
++func (h *hubTimes) add(d time.Duration) {
++	if d <= 0 {
++		return
++	}
++	for i, limit := range [...]time.Duration{10, 50, 250, 1000, 3000, 10000, 30000} {
++		if d <= limit*time.Millisecond {
++			h[i]++
++			return
++		}
++	}
++	h[len(h)-1]++
++}
++
++type hubCounters struct {
++	Attempts      uint64   `json:"attempts"`
++	Failures      uint64   `json:"failures"`
++	UsageSamples  uint64   `json:"usage_samples"`
++	Input         uint64   `json:"input_tokens"`
++	CacheRead     uint64   `json:"read_tokens"`
++	CacheWrite    uint64   `json:"write_tokens"`
++	HTTP          uint64   `json:"http_sends"`
++	Encoded       uint64   `json:"encoded_sends"`
++	KnownBytes    uint64   `json:"known_content_bytes"`
++	UnknownLength uint64   `json:"unknown_length"`
++	ToDispatch    hubTimes `json:"to_first_dispatch_ms"`
++	ToHeaders     hubTimes `json:"to_2xx_headers_ms"`
++	ToFirstEvent  hubTimes `json:"reporter_ttft_ms"`
++}
++
++type hubPerformance struct {
++	mu                         sync.Mutex
++	codex, claude, antigravity hubCounters
++}
++
++func newHubPerformance(flag string) *hubPerformance {
++	if flag != "1" {
++		return nil
++	}
++	p := new(hubPerformance)
++	go func() {
++		ticker := time.NewTicker(5 * time.Minute)
++		defer ticker.Stop()
++		for range ticker.C {
++			for provider, counters := range p.take() {
++				// Do not attach a request context to the summary.
++				if encoded, err := json.Marshal(counters); err == nil {
++					log.Infof("hub_5m provider=%s counts=%s", provider, encoded)
++				}
++			}
++		}
++	}()
++	return p
++}
++
++// Keep labels fixed even if plugins or upstreams supply arbitrary names.
++func (p *hubPerformance) bucket(provider string) *hubCounters {
++	switch provider {
++	case "codex":
++		return &p.codex
++	case "claude":
++		return &p.claude
++	case "antigravity":
++		return &p.antigravity
++	default:
++		return nil
++	}
++}
++
++// Called exclusively from publishAttemptRecord, under the existing once guard.
++// Each provider attempt counts once. Additional billing records are excluded.
++func (p *hubPerformance) outcome(provider string, failed bool, ttft time.Duration, b usage.TokenBreakdown) {
++	c := p.bucket(provider)
++	if c == nil {
++		return
++	}
++	valid := b.Quality == usage.TokenAccountingQualityComplete && b.Valid() &&
++		b.Input.TotalTokens > 0 && b.Input.TotalTokens <= 1_000_000_000
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	c.Attempts++
++	if failed {
++		c.Failures++
++		return
++	}
++	c.ToFirstEvent.add(ttft)
++	if valid {
++		// Canonical breakdown normalizes Codex (inclusive) and Claude
++		// (additive). Missing or inconsistent usage is never a cache miss.
++		c.UsageSamples++
++		c.Input += uint64(b.Input.TotalTokens)
++		c.CacheRead += uint64(b.Input.CacheReadTokens)
++		c.CacheWrite += uint64(b.Input.CacheWriteTokens)
++	}
++}
++
++// These are declared payload sizes per send, including encoding retries.
++// No body is read, even if a content length is missing.
++func (p *hubPerformance) sent(provider string, length int64, encoded, ok bool, prep, elapsed time.Duration) {
++	c := p.bucket(provider)
++	if c == nil {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	c.HTTP++
++	c.ToDispatch.add(prep)
++	if encoded {
++		c.Encoded++
++	}
++	if length <= 0 || length > 1<<40 {
++		c.UnknownLength++
++	} else {
++		c.KnownBytes += uint64(length)
++	}
++	if ok {
++		c.ToHeaders.add(elapsed)
++	}
++}
++
++func (p *hubPerformance) take() map[string]hubCounters {
++	out := make(map[string]hubCounters, 3)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	for _, provider := range []string{"codex", "claude", "antigravity"} {
++		c := p.bucket(provider)
++		if c.Attempts >= 5 {
++			out[provider] = *c
++		}
++		*c = hubCounters{}
++	}
++	return out
++}
++
++func (p *hubPerformance) observeHTTP(r *UsageReporter, req *http.Request, resp *http.Response, err error, started time.Time) {
++	ok := err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
++	var prep time.Duration
++	// A plain retry or redirect is another send, not another preparation.
++	if !r.requestedAt.IsZero() && r.hubSent.CompareAndSwap(false, true) {
++		prep = started.Sub(r.requestedAt)
++	}
++	p.sent(r.provider, req.ContentLength, req.Header.Get("Content-Encoding") != "", ok, prep, time.Since(started))
++}
+diff --git a/internal/runtime/executor/helps/hub_performance_test.go b/internal/runtime/executor/helps/hub_performance_test.go
+new file mode 100644
+index 00000000..2cc0eaa0
+--- /dev/null
++++ b/internal/runtime/executor/helps/hub_performance_test.go
+@@ -0,0 +1,164 @@
++package helps
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
++)
++
++func TestHubPerformanceCacheSemantics(t *testing.T) {
++	for _, s := range []string{"", "true", "0"} {
++		if newHubPerformance(s) != nil {
++			t.Fatal("opt-in must be explicit")
++		}
++	}
++	p := new(hubPerformance)
++	codex, ok := ParseCodexUsage([]byte(`{"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":75},"output_tokens":10,"total_tokens":110}}}`))
++	if !ok {
++		t.Fatal("codex fixture")
++	}
++	claude, ok := ParseClaudeStreamUsage([]byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":70,"cache_creation_input_tokens":19,"output_tokens":2}}}`))
++	if !ok {
++		t.Fatal("claude fixture")
++	}
++	writeOnly := ParseClaudeUsage([]byte(`{"usage":{"input_tokens":20,"cache_creation_input_tokens":9,"output_tokens":1}}`))
++	for i := 0; i < 5; i++ {
++		p.outcome("codex", false, 50*time.Millisecond, codex.TokenBreakdown)
++		p.outcome("claude", false, 2*time.Second, claude.TokenBreakdown)
++		p.outcome("claude", false, 0, writeOnly.TokenBreakdown)
++		p.outcome("codex", true, 1, codex.TokenBreakdown)
++		p.outcome("codex", false, 0, usage.TokenBreakdown{})
++		p.outcome("codex", false, 0, usage.NewSubsetTokenBreakdown(20, 30, 0, 0, 0, 20))
++		p.outcome("unknown-provider", false, 1, codex.TokenBreakdown)
++	}
++	p.outcome("antigravity", false, 1, codex.TokenBreakdown)
++	w := p.take()
++	if len(w) != 2 || len(p.take()) != 0 {
++		t.Fatalf("suppression/reset: %v", w)
++	}
++	c := w["codex"]
++	if c.Attempts != 20 || c.Failures != 5 || c.UsageSamples != 5 || c.Input != 500 || c.CacheRead != 375 || c.CacheWrite != 0 || c.ToFirstEvent != (hubTimes{0, 5}) {
++		t.Fatalf("codex: %+v", c)
++	}
++	a := w["claude"]
++	if a.Attempts != 10 || a.UsageSamples != 10 || a.Input != 645 || a.CacheRead != 350 || a.CacheWrite != 140 || a.ToFirstEvent[4] != 5 {
++		t.Fatalf("claude: %+v", a)
++	}
++}
++
++type hubPerfTransport func(*http.Request) (*http.Response, error)
++
++func (f hubPerfTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestHubPerformanceDoesNotAlterTrafficOrCountSideRecords(t *testing.T) {
++	// Keep the package-global substitution local to a serial test.
++	old := hubPerf
++	hubPerf = new(hubPerformance)
++	defer func() { hubPerf = old }()
++	ctx := context.Background()
++	for i := 0; i < 5; i++ {
++		r := NewUsageReporter(ctx, "codex", "discard-model", nil)
++		req, _ := http.NewRequest("POST", "https://example.invalid/discard-route", strings.NewReader("discard-body"))
++		req.Header.Set("Content-Encoding", "zstd")
++		req.Header.Set("X-Test", "discard-header")
++		want := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("discard-output"))}
++		var sends int
++		tr := usageTTFTRoundTripper{reporter: r, base: hubPerfTransport(func(got *http.Request) (*http.Response, error) {
++			sends++
++			if got != req || got.Header.Get("X-Test") != "discard-header" {
++				t.Fatal("mutated request")
++			}
++			raw, err := io.ReadAll(got.Body)
++			if err != nil || string(raw) != "discard-body" {
++				t.Fatal("wrong request bytes")
++			}
++			return want, nil
++		})}
++		resp, err := tr.RoundTrip(req)
++		if err != nil || resp != want || sends != 1 {
++			t.Fatal("changed transport semantics")
++		}
++		raw, err := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		if err != nil || string(raw) != "discard-output" {
++			t.Fatal("wrong response bytes")
++		}
++		r.Publish(ctx, usage.Detail{InputTokens: 30, CacheReadTokens: 20, OutputTokens: 10})
++		r.EnsurePublished(ctx)
++		r.PublishFailure(ctx, errors.New("discard-error"))
++		r.PublishAdditionalModel(ctx, "discard-addon", usage.Detail{InputTokens: 1})
++	}
++	w := hubPerf.take()
++	b := w["codex"]
++	if b.Attempts != 5 || b.HTTP != 5 || b.UsageSamples != 5 || b.Input != 150 || b.CacheRead != 100 || b.Encoded != 5 || b.KnownBytes != 60 || b.Failures != 0 {
++		t.Fatalf("bad attempt count: %+v", b)
++	}
++	raw, err := json.Marshal(w)
++	if err != nil || strings.Contains(string(raw), "discard-") {
++		t.Fatal("unexpected payload in report")
++	}
++}
++
++func TestHubPerformanceConcurrentReset(t *testing.T) {
++	p := new(hubPerformance)
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for n := 0; n < 100; n++ {
++				p.sent("claude", -1, true, false, 0, time.Second)
++				p.sent("claude", 99, false, true, 0, 31*time.Second)
++				p.outcome("claude", false, 3*time.Second, usage.TokenBreakdown{})
++			}
++		}()
++	}
++	wg.Wait()
++	c := p.take()["claude"]
++	if c.HTTP != 4000 || c.Attempts != 2000 || c.UnknownLength != 2000 || c.KnownBytes != 198000 || c.Encoded != 2000 || c.ToHeaders != (hubTimes{7: 2000}) {
++		t.Fatalf("lost counters: %+v", c)
++	}
++	var stop sync.WaitGroup
++	stop.Add(1)
++	go func() {
++		defer stop.Done()
++		for range 100 {
++			p.take()
++		}
++	}()
++	for range 100 {
++		p.outcome("codex", false, time.Second, usage.TokenBreakdown{})
++	}
++	stop.Wait()
++}
++
++func TestHubPerformanceRetry(t *testing.T) {
++	p := new(hubPerformance)
++	now := time.Now()
++	req, _ := http.NewRequest("POST", "https://example.invalid", nil)
++	req.ContentLength = 123
++	for range 5 {
++		r := &UsageReporter{provider: "claude", requestedAt: now.Add(-100 * time.Millisecond)}
++		req.Header.Set("Content-Encoding", "gzip")
++		p.observeHTTP(r, req, &http.Response{StatusCode: 415}, nil, now)
++		req.Header.Del("Content-Encoding")
++		p.observeHTTP(r, req, &http.Response{StatusCode: 200}, nil, now)
++		p.outcome("claude", false, time.Second, usage.TokenBreakdown{})
++	}
++	c := p.take()["claude"]
++	var headers uint64
++	for _, n := range c.ToHeaders {
++		headers += n
++	}
++	if c.HTTP != 10 || c.Encoded != 5 || c.Attempts != 5 || c.ToDispatch != (hubTimes{2: 5}) || headers != 5 {
++		t.Fatalf("incorrect retry metrics: %+v", c)
++	}
++}
+diff --git a/internal/runtime/executor/helps/usage_helpers.go b/internal/runtime/executor/helps/usage_helpers.go
+index 2dfb5116..acaae86b 100644
+--- a/internal/runtime/executor/helps/usage_helpers.go
++++ b/internal/runtime/executor/helps/usage_helpers.go
+@@ -71,6 +71,7 @@ type UsageReporter struct {
+ 	ttftStart            time.Time
+ 	ttftSet              bool
+ 	once                 sync.Once
++	hubSent              atomic.Bool
+ 
+ 	responseModelMu sync.RWMutex
+ 	// responseModel holds the latest model name reported by the upstream response.
+@@ -777,6 +778,10 @@ func (r *UsageReporter) EnsurePublished(ctx context.Context) {
+ // observability warnings that belong to the attempt rather than to a single event.
+ func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.Record) {
+ 	r.publishRecord(ctx, record)
++	if hubPerf != nil && usage.GenerateEnabled(record.Generate) && !record.Fail.StateOnly &&
++		(record.HomeSelection == nil || !record.HomeSelection.Additional) {
++		hubPerf.outcome(record.Provider, record.Failed, record.TTFT, record.Detail.TokenBreakdown)
++	}
+ 	r.warnModelSubstitution(ctx)
+ }
+ 
+@@ -980,7 +985,14 @@ func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
+ 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+ 	t.reporter.Upstream.ObserveHTTP(req)
+ 	t.reporter.StartResponseTTFT()
++	var start time.Time
++	if hubPerf != nil {
++		start = time.Now()
++	}
+ 	resp, errRoundTrip := t.base.RoundTrip(req)
++	if hubPerf != nil && t.reporter != nil && t.reporter.generate {
++		hubPerf.observeHTTP(t.reporter, req, resp, errRoundTrip, start)
++	}
+ 	if errRoundTrip != nil {
+ 		return resp, errRoundTrip
+ 	}
 diff --git a/internal/watcher/diff/config_diff.go b/internal/watcher/diff/config_diff.go
 index 1463885d..500d9500 100644
 --- a/internal/watcher/diff/config_diff.go
@@ -351,7 +1044,7 @@ index 5f19d03e..0cea64fe 100644
 +	}
 +}
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket_forward.go b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
-index 42ae36bf..7a84431f 100644
+index 54a867c5..283e8ec4 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket_forward.go
 +++ b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
 @@ -77,6 +77,17 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -394,7 +1087,7 @@ index 42ae36bf..7a84431f 100644
  				}
  			}
  		}()
-@@ -198,21 +202,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -202,21 +206,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  		select {
  		case interruptPayload := <-localFrames:
  			if turnEnded {
@@ -418,7 +1111,7 @@ index 42ae36bf..7a84431f 100644
  		case <-c.Request.Context().Done():
  			return handleContextDone()
  		case errMsg, ok := <-errs:
-@@ -271,21 +268,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -275,21 +272,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  
  			receivedDataChunkSeq++
  			// A queued local interrupt belongs to an in-flight HTTP turn:
@@ -443,7 +1136,7 @@ index 42ae36bf..7a84431f 100644
  						cancel(errWrite)
  						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
  					}
-@@ -306,7 +296,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -310,7 +300,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  					completed = false
  					turnEnded = false
  					if opts.localInterrupt != nil {
@@ -452,7 +1145,7 @@ index 42ae36bf..7a84431f 100644
  					}
  					outputItemsByIndex = make(map[int64][]byte)
  					outputItemsFallback = nil
-@@ -323,6 +313,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -327,6 +317,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  				}
  				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payloads[i])
  				var payloadErrMsg *interfaces.ErrorMessage
@@ -460,7 +1153,7 @@ index 42ae36bf..7a84431f 100644
  				// In Codex duplex mode the executor owns connection termination:
  				// payload errors after response.created are recoverable events;
  				// StreamChunk.Err still arrives through errs and closes the socket.
-@@ -366,6 +357,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -372,6 +363,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  					}
  					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
  					completedResponseID = responseCompletedIDFromPayload(payloads[i])
@@ -468,7 +1161,7 @@ index 42ae36bf..7a84431f 100644
  				} else if eventType == "response.failed" {
  					// A failed response ends the turn without a completion
  					// identity; only its local-interrupt window closes.
-@@ -390,6 +382,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -396,6 +388,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  						}
  					} else {
  						turnEnded = true
@@ -479,7 +1172,7 @@ index 42ae36bf..7a84431f 100644
  					}
  				}
  				markAPIResponseTimestamp(c)
-@@ -429,13 +425,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
+@@ -435,13 +431,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
  				// 	websocketPayloadPreview(payloads[i]),
  				// )
  				if turnEnded && opts.localInterrupt != nil && opts.localInterrupt.isActive() {
@@ -498,7 +1191,7 @@ index 42ae36bf..7a84431f 100644
  				}
  				markDownstreamCommitted()
  				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
-@@ -464,12 +458,13 @@ func completeResponsesWebsocketLocalInterrupt(
+@@ -470,12 +464,13 @@ func completeResponsesWebsocketLocalInterrupt(
  	writer *responsesWebsocketWriter,
  	wsTimelineLog websocketTimelineAppender,
  	cancel handlers.APIHandlerCancelFunc,
@@ -513,7 +1206,7 @@ index 42ae36bf..7a84431f 100644
  	output := responseCompletedOutputFromPayload([]byte(`{"response":{"output":[]}}`), outputItemsByIndex, outputItemsFallback)
  	incompleteDoc := ojson.NewDoc([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}`))
  	if errSet := incompleteDoc.Set("response.id", responseID); errSet != nil {
-@@ -480,6 +475,7 @@ func completeResponsesWebsocketLocalInterrupt(
+@@ -486,6 +481,7 @@ func completeResponsesWebsocketLocalInterrupt(
  		cancel(errSet)
  		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errSet
  	}
@@ -521,7 +1214,7 @@ index 42ae36bf..7a84431f 100644
  	cancel(context.Canceled)
  	if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, incompleteDoc.Bytes(), time.Now()); errWrite != nil {
  		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
-@@ -1055,6 +1051,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
+@@ -1061,6 +1057,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
  			status = http.StatusTooManyRequests
  			errText = http.StatusText(status)
  		}
@@ -762,6 +1455,261 @@ index b2023287..5301fdb6 100644
  	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
  		t.Fatal("local interrupt accepted after terminal event was written downstream")
  	}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_toolcache_sessions_test.go b/sdk/api/handlers/openai/openai_responses_websocket_toolcache_sessions_test.go
+new file mode 100644
+index 00000000..cf5874b7
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_websocket_toolcache_sessions_test.go
+@@ -0,0 +1,159 @@
++package openai
++
++import (
++	"bytes"
++	"fmt"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestResponsesWebsocketToolCacheIndependentProgress(t *testing.T) {
++	held := websocketToolCacheLock("session-a")
++	if held != websocketToolCacheLock(" \tsession-a\n") {
++		t.Fatal("equivalent session keys must take the same lock")
++	}
++	key := ""
++	for i := range 1024 {
++		candidate := fmt.Sprintf("independent-%d", i)
++		if websocketToolCacheLock(candidate) != held {
++			key = candidate
++			break
++		}
++	}
++	if key == "" {
++		t.Fatal("all sessions share one lock")
++	}
++
++	// Simulate one slow transaction while a different session opens, repairs,
++	// commits and closes. The deadline only guards against deadlock.
++	held.Lock()
++	done := make(chan bool, 1)
++	go func() {
++		retainResponsesWebsocketToolCaches(key)
++		payload := websocketToolCacheBenchPayload(0)
++		got, turn := prepareResponsesWebsocketFallbackTurn(key, payload)
++		turn.commit()
++		repaired := repairResponsesWebsocketToolCallsWithoutRecording(key, []byte(`{"input":[{"type":"function_call","call_id":"a"}]}`))
++		releaseResponsesWebsocketToolCaches(key)
++		done <- bytes.Equal(got, payload) && bytes.Contains(repaired, []byte(`"output":"ok"`))
++	}()
++	select {
++	case ok := <-done:
++		held.Unlock()
++		if !ok {
++			t.Fatal("unrelated session failed to repair committed output")
++		}
++	case <-time.After(5 * time.Second):
++		held.Unlock()
++		t.Fatal("unrelated session blocked")
++	}
++}
++
++func TestResponsesWebsocketToolCacheAtomicRepair(t *testing.T) {
++	const key = "atomic-repair"
++	retainResponsesWebsocketToolCaches(key)
++	defer releaseResponsesWebsocketToolCaches(key)
++	commit := func(version string) {
++		turn := newResponsesWebsocketToolCacheTurn(key)
++		for _, call := range []string{"a", "b"} {
++			turn.recordRawItem("function_call_output", call,
++				[]byte(`{"type":"function_call_output","call_id":"`+call+`","output":"`+version+`"}`))
++		}
++		turn.commit()
++	}
++	commit("old")
++	var wg sync.WaitGroup
++	wg.Go(func() {
++		for range 200 {
++			commit("new")
++			commit("old")
++		}
++	})
++	defer wg.Wait()
++	input := []byte(`{"input":[{"type":"function_call","call_id":"a"},{"type":"function_call","call_id":"b"}]}`)
++	for range 400 {
++		got := repairResponsesWebsocketToolCallsWithoutRecording(" "+key, input)
++		if bytes.Count(got, []byte(`"output":"old"`)) != 2 && bytes.Count(got, []byte(`"output":"new"`)) != 2 {
++			t.Fatalf("repair observed a partial commit: %s", got)
++		}
++	}
++}
++
++func TestResponsesWebsocketToolCacheCollidingSessions(t *testing.T) {
++	// Pigeonhole principle guarantees a collision independent of the seed.
++	seen := make(map[*sync.RWMutex]string)
++	for i := range len(websocketToolCacheStripes) + 1 {
++		key := fmt.Sprintf("collision-%d", i)
++		mu := websocketToolCacheLock(key)
++		other, ok := seen[mu]
++		if !ok {
++			seen[mu] = key
++			continue
++		}
++		for _, k := range []string{other, key} {
++			retainResponsesWebsocketToolCaches(k)
++			_, turn := prepareResponsesWebsocketFallbackTurn(k, bytes.ReplaceAll(websocketToolCacheBenchPayload(0), []byte(`"ok"`), []byte(`"`+k+`"`)))
++			turn.commit()
++		}
++		releaseResponsesWebsocketToolCaches(" " + key)
++		defer releaseResponsesWebsocketToolCaches(other)
++		for _, cache := range []*websocketToolOutputCache{defaultWebsocketToolCallCache, defaultWebsocketToolOutputCache} {
++			if _, exists := cache.get(key, "a"); exists {
++				t.Fatal("last release left a cached entry")
++			}
++			if _, exists := cache.get(other, "a"); !exists {
++				t.Fatal("release lost a colliding session")
++			}
++		}
++		got, _ := defaultWebsocketToolOutputCache.get(other, "a")
++		if !bytes.Contains(got, []byte(`"output":"`+other+`"`)) {
++			t.Fatal("colliding outputs were mixed")
++		}
++		return
++	}
++	t.Fatal("lock storage was not bounded")
++}
++
++func websocketToolCacheBenchPayload(padding int) []byte {
++	return []byte(`{"input":[{"type":"message","content":"` + strings.Repeat("x", padding) +
++		`"},{"type":"function_call","call_id":"a","name":"test","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"ok"}]}`)
++}
++
++// Each worker represents one socket. Mix small tool turns with long transcripts
++// so an unrelated commit can arrive while another worker is still parsing.
++func BenchmarkWebsocketToolCacheSessions(b *testing.B) {
++	small := websocketToolCacheBenchPayload(4 << 10)
++	large := websocketToolCacheBenchPayload(1 << 20)
++	for _, tc := range []struct {
++		name       string
++		largeEvery int
++	}{
++		{"small", 0}, {"mixed", 8}, {"large", 1},
++	} {
++		b.Run(tc.name, func(b *testing.B) {
++			var workers atomic.Int64
++			b.ReportAllocs()
++			b.RunParallel(func(pb *testing.PB) {
++				worker := int(workers.Add(1))
++				key := fmt.Sprintf("bench-session-%d", worker)
++				retainResponsesWebsocketToolCaches(key)
++				defer releaseResponsesWebsocketToolCaches(key)
++				for i := worker; pb.Next(); i++ {
++					payload := small
++					if tc.largeEvery > 0 && i%tc.largeEvery == 0 {
++						payload = large
++					}
++					got, turn := prepareResponsesWebsocketFallbackTurn(key, payload)
++					if len(got) != len(payload) || turn == nil || len(turn.outputs) != 1 || len(turn.calls) != 1 {
++						b.Error("unexpected repair or missing tool data")
++						return
++					}
++					turn.commit()
++				}
++			})
++		})
++	}
++}
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+index 16ac6856..5cad4aca 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+@@ -2,6 +2,7 @@ package openai
+ 
+ import (
+ 	"bytes"
++	"hash/maphash"
+ 	"net/http"
+ 	"strings"
+ 	"sync"
+@@ -20,7 +21,18 @@ const (
+ var defaultWebsocketToolOutputCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
+ var defaultWebsocketToolCallCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
+ var defaultWebsocketToolSessionRefs = newWebsocketToolSessionRefCounter()
+-var defaultWebsocketToolCacheTransactionMu sync.RWMutex
++
++// One transaction only touches one session. Keep its call and output caches
++// consistent with its reference count without blocking unrelated transcripts.
++// The fixed stripe count bounds memory. A collision only adds contention.
++var websocketToolCacheSeed = maphash.MakeSeed()
++var websocketToolCacheStripes [128]sync.RWMutex
++
++func websocketToolCacheLock(sessionKey string) *sync.RWMutex {
++	// Use the same normalization as the caches and reference counter.
++	hash := maphash.String(websocketToolCacheSeed, strings.TrimSpace(sessionKey))
++	return &websocketToolCacheStripes[hash%uint64(len(websocketToolCacheStripes))]
++}
+ 
+ type websocketToolOutputCache struct {
+ 	mu            sync.Mutex
+@@ -210,8 +222,9 @@ func (c *websocketToolSessionRefCounter) release(sessionKey string) bool {
+ }
+ 
+ func retainResponsesWebsocketToolCaches(sessionKey string) {
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolCacheLock(sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolSessionRefs == nil {
+ 		return
+ 	}
+@@ -219,8 +232,9 @@ func retainResponsesWebsocketToolCaches(sessionKey string) {
+ }
+ 
+ func releaseResponsesWebsocketToolCaches(sessionKey string) {
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolCacheLock(sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolSessionRefs == nil {
+ 		return
+ 	}
+@@ -320,8 +334,9 @@ func (t *responsesWebsocketToolCacheTurn) commit() {
+ 	if t == nil || t.sessionKey == "" {
+ 		return
+ 	}
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolCacheLock(t.sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolOutputCache != nil {
+ 		for _, callID := range t.outputOrder {
+ 			defaultWebsocketToolOutputCache.record(t.sessionKey, callID, t.outputs[callID])
+@@ -339,15 +354,17 @@ func repairResponsesWebsocketToolCalls(sessionKey string, payload []byte) []byte
+ }
+ 
+ func repairResponsesWebsocketToolCallsWithoutRecording(sessionKey string, payload []byte) []byte {
+-	defaultWebsocketToolCacheTransactionMu.RLock()
+-	defer defaultWebsocketToolCacheTransactionMu.RUnlock()
++	mu := websocketToolCacheLock(sessionKey)
++	mu.RLock()
++	defer mu.RUnlock()
+ 	return repairResponsesWebsocketToolCallsWithCachesMode(defaultWebsocketToolOutputCache, defaultWebsocketToolCallCache, sessionKey, payload, false, nil)
+ }
+ 
+ func prepareResponsesWebsocketFallbackTurn(sessionKey string, payload []byte) ([]byte, *responsesWebsocketToolCacheTurn) {
+ 	turn := newResponsesWebsocketToolCacheTurn(sessionKey)
+-	defaultWebsocketToolCacheTransactionMu.RLock()
+-	defer defaultWebsocketToolCacheTransactionMu.RUnlock()
++	mu := websocketToolCacheLock(sessionKey)
++	mu.RLock()
++	defer mu.RUnlock()
+ 	payload = repairResponsesWebsocketToolCallsWithCachesMode(
+ 		defaultWebsocketToolOutputCache,
+ 		defaultWebsocketToolCallCache,
 diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
 index 78cc545a..13729cd8 100644
 --- a/sdk/cliproxy/auth/conductor_cooldown.go

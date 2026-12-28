@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 BASE = Path(__file__).resolve().parent.parent
+PROXY = Path(os.environ.get('HUB_TEST_PROXY') or BASE / 'cliproxyapi-guarded')
 # The router plugin is a .dylib on macOS and a .so elsewhere; HUB_TEST_ROUTER names a build to test.
 ROUTER = Path(os.environ.get('HUB_TEST_ROUTER') or BASE / ('key-router-source/out/key-router.' + ('dylib' if sys.platform == 'darwin' else 'so')))
 NODE = shutil.which('node') or 'node'
@@ -120,7 +121,7 @@ plugins:
         env = {**os.environ, 'HOME': str(home), 'HUB_GATEWAY_DIR': str(hub), 'HUB_GATEWAY_PORT': str(gateway_port),
                'HUB_BACKEND_PORT': str(proxy_port)}
         log = (root / 'server.log').open('w+')
-        proxy = subprocess.Popen([str(BASE / 'cliproxyapi-guarded'), '-config', str(config), '-local-model'], stdout=log, stderr=log)
+        proxy = subprocess.Popen([str(PROXY), '-config', str(config), '-local-model'], stdout=log, stderr=log)
         gateway = subprocess.Popen([NODE, str(BASE / 'team-gateway.cjs')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def cli(*args, ok=True):

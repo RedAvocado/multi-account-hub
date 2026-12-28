@@ -28,7 +28,7 @@ index a62c313..3b5f482 100644
  gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
  gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 diff --git a/main.go b/main.go
-index 3a3a1b3..d217d52 100644
+index 3a3a1b3..33f39cc 100644
 --- a/main.go
 +++ b/main.go
 @@ -50,7 +50,9 @@ import (
@@ -205,7 +205,7 @@ index 3a3a1b3..d217d52 100644
  	logf(table, "user=%s model=%s: rejected, none of %d candidate(s) is allowed", user.Name, req.Model, len(req.Candidates))
  	return okEnvelope(pluginapi.SchedulerPickResponse{
  		Handled:      true,
-@@ -356,18 +393,116 @@ func pickAuth(raw []byte) ([]byte, error) {
+@@ -356,18 +393,122 @@ func pickAuth(raw []byte) ([]byte, error) {
  	})
  }
  
@@ -269,27 +269,15 @@ index 3a3a1b3..d217d52 100644
 +	for eligible < len(candidates) && candidates[eligible].Priority == candidates[0].Priority {
 +		eligible++
 +	}
-+	if binding, ok := affinity.bindings[key]; ok && now.Before(binding.expires) &&
-+		!drainingWithAlternative(binding.authID, candidates, req.Model, quotas, now) &&
-+		!expiringAlternative(binding.authID, candidates[:eligible], req.Model, quotas, now) {
-+		// A healthy fallback session remains warm when a primary recovers.
-+		// Primary preference governs new bindings, not every tool call.
-+		for _, candidate := range primary {
-+			if candidate.ID == binding.authID {
-+				binding.expires = now.Add(time.Hour)
-+				affinity.bindings[key] = binding
-+				return candidate.ID, true
-+			}
-+		}
-+		for _, candidate := range access {
-+			// Retain equivalent OAuth subscriptions across primary recovery;
-+			// paid API-key fallbacks retain primary-before-access semantics.
-+			oauth := (candidate.Provider == "codex" || candidate.Provider == "claude") && strings.HasSuffix(candidate.ID, ".json") && !strings.Contains(candidate.ID, ":apikey:")
-+			if candidate.ID == binding.authID && (len(primary) == 0 || oauth) {
-+				binding.expires = now.Add(time.Hour)
-+				affinity.bindings[key] = binding
-+				return candidate.ID, true
-+			}
++	if binding, ok := affinity.bindings[key]; ok && now.Before(binding.expires) {
++		// A warm fallback may be outside the pool eligible for new sessions.
++		// Check its own reserve against only the accounts that can replace it.
++		pinned, allowed := boundCandidate(binding.authID, primary, access)
++		if allowed && !drainingWithAlternative(pinned, candidates[:eligible], req.Model, quotas, now) &&
++			!expiringAlternative(binding.authID, candidates[:eligible], req.Model, quotas, now) {
++			binding.expires = now.Add(time.Hour)
++			affinity.bindings[key] = binding
++			return binding.authID, true
 +		}
 +	}
 +	if len(affinity.bindings) >= 4096 {
@@ -317,6 +305,24 @@ index 3a3a1b3..d217d52 100644
 +	return choice, true
 +}
 +
++func boundCandidate(authID string, primary, access []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerAuthCandidate, bool) {
++	for _, candidate := range primary {
++		if candidate.ID == authID {
++			return candidate, true
++		}
++	}
++	for _, candidate := range access {
++		if candidate.ID != authID {
++			continue
++		}
++		// Only equivalent OAuth subscriptions may stay warm across primary
++		// recovery. Paid API-key fallbacks keep primary-before-access semantics.
++		oauth := (candidate.Provider == "codex" || candidate.Provider == "claude") && strings.HasSuffix(candidate.ID, ".json") && !strings.Contains(candidate.ID, ":apikey:")
++		return candidate, len(primary) == 0 || oauth
++	}
++	return pluginapi.SchedulerAuthCandidate{}, false
++}
++
 +func canonicalModel(model string) string {
 +	model = strings.ToLower(strings.TrimSpace(model))
 +	if i := strings.LastIndex(model, "("); i > 0 && strings.HasSuffix(model, ")") {
@@ -326,7 +332,7 @@ index 3a3a1b3..d217d52 100644
  }
  
  // tier classifies an account for a user; primary wins over access.
-@@ -388,6 +523,12 @@ func matchesAny(rules []string, candidate pluginapi.SchedulerAuthCandidate) bool
+@@ -388,6 +529,12 @@ func matchesAny(rules []string, candidate pluginapi.SchedulerAuthCandidate) bool
  	note := strings.ToLower(candidate.Attributes["note"])
  	provider := strings.ToLower(candidate.Provider)
  	for _, rule := range rules {
@@ -339,7 +345,7 @@ index 3a3a1b3..d217d52 100644
  		if ruleProvider, identity, scoped := strings.Cut(rule, ":"); scoped {
  			if ruleProvider == provider && containsToken(id, identity) {
  				return true
-@@ -429,9 +570,7 @@ func isIdentityChar(c byte) bool {
+@@ -429,9 +576,7 @@ func isIdentityChar(c byte) bool {
  // ?key=). Request headers are a fallback for hosts without caller_scope.
  func (t *routingTable) userFor(opts pluginapi.SchedulerOptions) *userConfig {
  	if scope, _ := opts.Metadata["caller_scope"].(string); scope != "" {
@@ -350,7 +356,7 @@ index 3a3a1b3..d217d52 100644
  	}
  	get := func(name string) string {
  		for key, values := range opts.Headers {
-@@ -480,8 +619,9 @@ func handleManagement(raw []byte) ([]byte, error) {
+@@ -480,8 +625,9 @@ func handleManagement(raw []byte) ([]byte, error) {
  	})
  }
  
@@ -364,10 +370,10 @@ index 3a3a1b3..d217d52 100644
  func loadedConfig() *routingTable {
 diff --git a/quota.go b/quota.go
 new file mode 100644
-index 0000000..056ae1f
+index 0000000..bc2775c
 --- /dev/null
 +++ b/quota.go
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,436 @@
 +package main
 +
 +import (
@@ -396,20 +402,13 @@ index 0000000..056ae1f
 +
 +// drainingWithAlternative reports whether a pinned account is at or below the
 +// reserve while another candidate still has known healthy headroom.
-+func drainingWithAlternative(authID string, candidates []pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) bool {
-+	draining := false
-+	for _, candidate := range candidates {
-+		if candidate.ID != authID {
-+			continue
-+		}
-+		headroom, known := quotaHeadroom(candidate, model, snapshot, now)
-+		draining = known && headroom <= admissionReserve
-+	}
-+	if !draining {
++func drainingWithAlternative(pinned pluginapi.SchedulerAuthCandidate, candidates []pluginapi.SchedulerAuthCandidate, model string, snapshot quotaSnapshot, now time.Time) bool {
++	headroom, known := quotaHeadroom(pinned, model, snapshot, now)
++	if !known || headroom > admissionReserve {
 +		return false
 +	}
 +	for _, candidate := range candidates {
-+		if candidate.ID == authID {
++		if candidate.ID == pinned.ID {
 +			continue
 +		}
 +		if headroom, known := quotaHeadroom(candidate, model, snapshot, now); known && headroom > admissionReserve {
@@ -813,10 +812,10 @@ index 0000000..056ae1f
 +}
 diff --git a/quota_test.go b/quota_test.go
 new file mode 100644
-index 0000000..b29a4d0
+index 0000000..c12d4aa
 --- /dev/null
 +++ b/quota_test.go
-@@ -0,0 +1,751 @@
+@@ -0,0 +1,826 @@
 +package main
 +
 +import (
@@ -1501,6 +1500,81 @@ index 0000000..b29a4d0
 +	claudeSnapshot.Accounts[pinned] = accountQuota{Provider: "claude", CheckedAt: now, Windows: window(1, 70)}
 +	if got, _ := bestForSession(user, claudeReq, claude, nil, claudeSnapshot, now); got != spare {
 +		t.Fatalf("Claude session stayed on an account with an exhausted 5h window, got %s", got)
++	}
++}
++
++func TestFallbackReserveOnPrimaryRecovery(t *testing.T) {
++	now := time.Unix(1800000000, 0)
++	for _, tc := range []struct {
++		name              string
++		fallback, primary float64
++		stale             string
++		wantPrimary       bool
++	}{
++		{"at reserve", admissionReserve, 50, "", true},
++		{"below reserve", 1, 50, "", true},
++		{"warm and healthy", admissionReserve + 0.1, 50, "", false},
++		{"both low", 1, admissionReserve, "", false},
++		{"stale fallback", 1, 50, "fallback.json", false},
++		{"stale primary", 1, 50, "primary.json", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			user := &userConfig{Name: "fallback-reserve"}
++			req := pluginapi.SchedulerPickRequest{Provider: "codex", Model: "gpt-6.3-astra",
++				Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"canonical_session_id": t.Name()}}}
++			access := []pluginapi.SchedulerAuthCandidate{{ID: "fallback.json", Provider: "codex"}}
++			// The lower-priority primary cannot actually take this request.
++			primary := []pluginapi.SchedulerAuthCandidate{
++				{ID: "lower.json", Provider: "codex"},
++				{ID: "primary.json", Provider: "codex", Priority: 1},
++			}
++			_, snapshot := weightedFixture(now, map[string]float64{
++				"fallback.json": tc.fallback, "primary.json": tc.primary, "lower.json": 90,
++			})
++			if tc.stale != "" {
++				q := snapshot.Accounts[tc.stale]
++				q.CheckedAt = now.Add(-quotaMaxAge - time.Second)
++				snapshot.Accounts[tc.stale] = q
++			}
++			if got, _ := bestForSession(user, req, nil, access, snapshot, now); got != "fallback.json" {
++				t.Fatalf("setup selected %q", got)
++			}
++			want := "fallback.json"
++			if tc.wantPrimary {
++				want = "primary.json"
++			}
++			if got, _ := bestForSession(user, req, primary, access, snapshot, now.Add(time.Second)); got != want {
++				t.Fatalf("primary recovery selected %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++func TestClaudeFallbackUsesModelReserveAndHonorsPrimaryForPaidKeys(t *testing.T) {
++	now := time.Unix(1800000000, 0)
++	user := &userConfig{Name: "claude-fallback"}
++	primary := []pluginapi.SchedulerAuthCandidate{{ID: "work.json", Provider: "claude"}}
++	healthy, low := 70.0, 1.0
++	for _, tc := range []struct{ model, fallback, want string }{
++		{"claude-opus-5-5", "other.json", "work.json"},
++		{"claude-sonnet-5-5", "other.json", "other.json"},
++		{"claude-sonnet-5-5", "other:apikey:paid.json", "work.json"},
++	} {
++		req := pluginapi.SchedulerPickRequest{Provider: "claude", Model: tc.model,
++			Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"canonical_session_id": tc.fallback}}}
++		access := []pluginapi.SchedulerAuthCandidate{{ID: tc.fallback, Provider: "claude"}}
++		snapshot := quotaSnapshot{Version: 1, Accounts: map[string]accountQuota{
++			"work.json": {Provider: "claude", CheckedAt: now, Windows: []quotaWindow{{Label: "1w", Remaining: &healthy}}},
++			tc.fallback: {Provider: "claude", CheckedAt: now, Windows: []quotaWindow{
++				{Label: "1w", Remaining: &healthy}, {Label: "Opus", Remaining: &low},
++			}},
++		}}
++		if got, _ := bestForSession(user, req, nil, access, snapshot, now); got != tc.fallback {
++			t.Fatalf("setup selected %q", got)
++		}
++		if got, _ := bestForSession(user, req, primary, access, snapshot, now.Add(time.Second)); got != tc.want {
++			t.Fatalf("%s on %s recovered to %q, want %q", tc.model, tc.fallback, got, tc.want)
++		}
 +	}
 +}
 +

@@ -65,6 +65,11 @@ def main():
     executor = sources['proxy'] / 'internal/runtime/executor'
     shutil.copyfile(ROOT / 'tests/hub_wire_test.go', executor / 'hub_wire_test.go')
     run(['go', 'test', './internal/runtime/executor', '-run', '^TestHubWireTransport$'], cwd=sources['proxy'], env=env)
+    # Synthetic transports and in-memory tool transcripts only.
+    run(['go', 'test', './internal/runtime/executor/helps', './internal/runtime/executor',
+         './sdk/api/handlers/openai', '-run',
+         '^Test(HubPerformance|ClaudeLargeGzip|Claude(Executor)?UpstreamCompression|ResponsesWebsocketToolCache|ResponsesWebsocketFallbackTurn|RepairResponsesWebsocketToolCalls|RecordResponsesWebsocket)'],
+        cwd=sources['proxy'], env=env)
     run(['go', 'test', './...'], cwd=sources['router'], env=env)
     run(['go', 'build', '-buildvcs=false', '-o', output / 'cliproxyapi-guarded', './cmd/server'], cwd=sources['proxy'], env=env)
     run(['go', 'build', '-buildvcs=false', '-o', output / 'cliproxyapi-auth-helper', './cmd/server'], cwd=helper, env=env)

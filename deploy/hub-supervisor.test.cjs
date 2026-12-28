@@ -79,6 +79,13 @@ test('a reload replaces the gateway under load without failing a request', {time
       res.once('end', () => resolve(res.statusCode));
       res.once('error', () => resolve('response error'));
     });
+    // A forced worker crash can strand a probe in the OS connect timeout.
+    // Bound each probe so until() can enforce its deadline. A timeout during
+    // a planned reload is still recorded as a failure, with no extra retry.
+    const deadline = setTimeout(() => {
+      req.destroy(Object.assign(new Error('model probe timed out'), {code: 'ETIMEDOUT'}));
+    }, 4000);
+    req.once('close', () => clearTimeout(deadline));
     // A reused connection can close just as a request is written; clients retry that, as Node documents.
     req.once('error', error => resolve(!retried && req.reusedSocket && error.code === 'ECONNRESET' ? get(true) : error.code));
     req.end();

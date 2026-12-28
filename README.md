@@ -111,6 +111,64 @@ private configuration separately. The example keeps upstream WebSocket
 reuse and incremental forwarding off. Model selection and session affinity
 remain independent of compression.
 
+Claude upstream compression stays off by default. With the existing
+`upstream.claude.upstream-request-compression` setting enabled, the proxy
+tries fast gzip for eligible requests of 256 KiB through 32 MiB. It checks
+three small samples, requires at least a third saved on the final body and
+allows two concurrent large encodes. Busy encoders, larger requests and
+poor compression leave the original request available for immediate use.
+Small requests retain the existing behavior. A rejected encoding can retry
+once with the original bytes. This affects the proxy-to-provider leg only.
+
+For Codex WebSocket tool repair, each session now takes one of 128 locks.
+The same session keeps its commit and cleanup ordering. Sessions that hash
+to the same lock can still wait for one another.
+
+#### Measuring latency and prompt caching
+
+Run the read-only analyzer on the hub, or pass the five-minute history on
+standard input with `-`. No provider request or running service change is needed.
+
+```bash
+python3 -IB scripts/hub-latency.py ~/.local/share/cliproxy-hub/metrics-history.json --hours 6
+```
+
+The report pools histograms and drops groups below five calls. Check the
+bucket and sample counts. Upload groups use mean bytes in five-minute
+windows. They cannot attribute delays to a specific request. A gateway
+first event can be metadata. Incremental WebSocket bytes can be much
+smaller than the reconstructed HTTP body sent upstream.
+
+The patched Go proxy also supports optional `HUB_PERF_AGGREGATES=1`.
+When enabled at process start, it emits one `hub_5m` info line per provider
+per five-minute interval with at least five completed attempts. Only totals
+and histograms for Codex, Claude and Antigravity are emitted. No session
+identifiers, models, headers or content are included. Incomplete intervals
+are discarded on exit. This is independent of accounting and routing.
+
+- Compare `usage_samples` with successful attempts. For valid reported
+  input totals, divide `read_tokens` by `input_tokens` to estimate the
+  share of input tokens read from cache. Cache writes are separate. Missing
+  or inconsistent totals are excluded. Unreported cache detail can still
+  understate reuse. This is a token ratio, not the fraction of calls hitting cache.
+- HTTP sends include encoding retries and redirects. Known sizes are declared
+  body lengths after encoding. Unknown lengths have a separate count.
+  Sends and completions can fall in different intervals.
+- Histograms use disjoint bins with inclusive upper bounds of 10, 50, 250,
+  1000, 3000, 10000 and 30000 ms, then overflow. `to_first_dispatch_ms`
+  starts at executor reporter creation and ends at the first HTTP send.
+  `to_2xx_headers_ms` includes connection setup, upload and the wait for
+  response headers. `reporter_ttft_ms` uses the provider reporter's first
+  token or first packet timing. These phases can overlap. None isolates
+  model queue time.
+
+For validation, start with a separate instance and synthetic requests.
+Compare like workloads before and after each change. Watch first-event
+percentiles, errors, retries, disconnects, cache coverage and CPU. If any
+regress, route new sessions to the previous build and drain the candidate
+before retirement. Keep the old artifacts and settings together. Replacing
+the router clears in-memory bindings and can temporarily cool the cache.
+
 ### Choosing an account
 
 New sessions use a weighted choice among the member's permitted, available
@@ -126,11 +184,13 @@ model-specific limits apply only to that model family; Cowork limits do not
 constrain coding requests.
 
 New sessions avoid accounts within a 3% reserve when healthier accounts are
-available. Healthy sessions stay on the same account for prompt caching, with a
-one-hour idle timeout. Once a session's account drains into the reserve and
-another permitted account is healthy, the session's next request moves there,
-so members never reach the provider's usage-limit error. Without a healthy
-alternative, the session keeps its account. A provider quota rejection before
+available. Healthy sessions usually stay on the same account for prompt
+caching, with a one-hour idle timeout. A warm OAuth fallback can stay bound
+when a primary returns. If the bound account has at most 3% remaining,
+the router checks for a known healthy replacement in the eligible priority
+tier. Unknown quota alone does not force this switch. An expiring quota
+window at the maximum spending pace can also move healthy sessions.
+A provider quota rejection before
 streaming also retries another available account. Responses already streaming
 are not replayed, which avoids duplicate output or tool calls.
 
@@ -176,8 +236,7 @@ the preference, while actual quota and the 3% admission reserve still apply.
 Credit details refresh every five minutes and when the available count changes,
 with a separate 15-minute freshness limit. An uncertain count change suppresses
 the credit bonus. Account priority and primary/access permissions still apply.
-Replacing the plugin resets its in-memory bindings once; normal quota updates
-do not move healthy sessions.
+Replacing the plugin resets its in-memory bindings once.
 
 The background monitor automatically redeems available banked Codex reset
 credits 60 seconds before each credit expires, for every connected, enabled
@@ -695,6 +754,12 @@ the full API, the terminal commands and what is stored.
   password ends the sessions that used it.
 
 ## Development
+
+To test a staged build without replacing installed binaries, set
+`HUB_TEST_PROXY` and `HUB_TEST_ROUTER` to the absolute paths of the guarded
+proxy and router library in the artifacts directory printed by
+`python3 scripts/build-upstream.py`. The build runs synthetic tests for
+cache accounting, concurrent tool repair, compression and routing.
 
 Tests use temporary directories and synthetic credentials:
 
