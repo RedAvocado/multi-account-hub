@@ -13,7 +13,14 @@ const active = credit => !credit.finishedAt;
 // grants. No provider calls run on model requests. Credit IDs are private state;
 // credentials, account emails and provider bodies are never persisted here.
 function createResetCreditWatcher({directory, authDir, enqueue, accountLabel = () => 'Codex account',
-  management = managementClient(authDir), now = Date.now, afterReset = async () => {}}) {
+  management = managementClient(authDir), now = Date.now, afterReset = async () => {},
+  digestZone = 'America/Denver', digestHour = 9}) {
+  const localParts = time => Object.fromEntries(new Intl.DateTimeFormat('en-US', {timeZone: digestZone,
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23'})
+    .formatToParts(time).map(part => [part.type, part.value]));
+  const localDay = time => { const p = localParts(time); return `${p.year}-${p.month}-${p.day}`; };
+  const clock = time => new Intl.DateTimeFormat('en-US', {timeZone: digestZone, hour: 'numeric',
+    minute: '2-digit', timeZoneName: 'short'}).format(time);
   const stateFile = path.join(directory, 'reset-credit-watcher.json');
   let state;
   try {
@@ -136,6 +143,15 @@ function createResetCreditWatcher({directory, authDir, enqueue, accountLabel = (
             for (const value of credits) {
               const id = hash(value.id), previous = record.credits[id];
               if (value.status === 'available' && Date.parse(value.expires_at) > now()) {
+                // An account that was briefly removed or disabled closed its
+                // credits as unavailable; the provider still lists them, so
+                // schedule them again under a fresh alert ID.
+                if (previous?.outcome === 'unavailable' && !previous.attempts) {
+                  for (const field of ['finishedAt', 'outcome', 'notified', 'lastOutcome', 'lastError']) delete previous[field];
+                  previous.nextAttemptAt = 0;
+                  previous.revived = (previous.revived || 0) + 1;
+                  previous.eventId = 'reset-' + redemptionId(ctx, value.id) + '-r' + previous.revived;
+                }
                 record.credits[id] ||= {id: value.id, expiresAt: Date.parse(value.expires_at),
                   targetAt: Date.parse(value.expires_at) - LEAD, nextAttemptAt: 0, attempts: 0,
                   eventId: 'reset-' + redemptionId(ctx, value.id)};
@@ -152,6 +168,7 @@ function createResetCreditWatcher({directory, authDir, enqueue, accountLabel = (
         }
       }));
       state.lastDiscoveryAt = now(); save();
+      try { digest(); } catch (_) { /* Retried on the next refresh. */ }
       return status();
     }).finally(() => { refreshing = undefined; });
     return refreshing;
@@ -213,6 +230,29 @@ function createResetCreditWatcher({directory, authDir, enqueue, accountLabel = (
       }
     }
     await Promise.all(jobs);
+  }
+  // Once per local day, from digestHour onward (including a late start), list
+  // every redemption targeted for that day. Days without one send nothing.
+  function digest() {
+    const time = now(), day = localDay(time);
+    if (state.digestDay === day || Number(localParts(time).hour) < digestHour) return;
+    const entries = [];
+    for (const [key, record] of Object.entries(state.accounts)) {
+      for (const credit of Object.values(record.credits)) {
+        if (localDay(credit.targetAt) === day) entries.push({ctx: contexts.get(key), credit});
+      }
+    }
+    if (entries.length) {
+      entries.sort((a, b) => a.credit.targetAt - b.credit.targetAt);
+      const lines = entries.map(({ctx, credit}) => {
+        const done = credit.finishedAt ? ` (already done: ${credit.outcome})` : '';
+        return `• ${ctx ? accountLabel(ctx.file) : 'Disconnected Codex account'}: ${clock(credit.targetAt)}` +
+          ` (expires ${clock(credit.expiresAt)})${done}`;
+      });
+      enqueue(`reset-digest-${day}`, `🗓️ Banked resets scheduled today (${entries.length}):\n${lines.join('\n')}\n` +
+        'Each redeems automatically 60 seconds before expiry.');
+    }
+    state.digestDay = day; save();
   }
   function status() {
     const credits = Object.values(state.accounts).flatMap(a => Object.values(a.credits));

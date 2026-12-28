@@ -8,8 +8,7 @@
 // counts. Nothing here may throw: counting must never interrupt a request.
 // Prompts and responses are never recorded.
 const fs = require('node:fs');
-const path = require('node:path');
-const crypto = require('node:crypto');
+const {saveCounts} = require('../portal/ledger-publisher.cjs');
 
 const TEN_MINUTES = 10 * 60 * 1000, HOUR = 60 * 60 * 1000, DAY = 24 * HOUR, WEEK = 7 * DAY;
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -36,26 +35,43 @@ function createWorkerUsage({file, now = Date.now, flushMs = 5000, maxIds = 1000}
   let unsaved = new Map(); // counts recorded here since the last save
   let loadedAt = -Infinity, flushedAt = -Infinity, timer = null;
 
-  function read() {
+  function decode(value) {
     const loaded = new Map();
-    try {
-      if (fs.statSync(file).size > MAX_BYTES) return loaded;
-      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (value?.version !== 1 || !value.workers || typeof value.workers !== 'object' || Array.isArray(value.workers)) return loaded;
-      for (const [id, stored] of Object.entries(value.workers)) {
-        if (!validId(id) || !stored || typeof stored !== 'object') continue;
-        const entry = emptyEntry();
-        for (const name of Object.keys(SERIES)) {
-          for (const [start, counts] of Object.entries(stored[name] && typeof stored[name] === 'object' ? stored[name] : {})) {
-            const at = Number(start);
-            if (!Number.isSafeInteger(at) || at <= 0 || !Array.isArray(counts) || counts.length !== FIELDS.length) continue;
-            entry[name].set(at, counts.map((value, index) => count(value, LIMITS[index])));
+    if (value === undefined) return loaded;
+    if (value?.version !== 1 || !value.workers || typeof value.workers !== 'object' || Array.isArray(value.workers)) {
+      throw new Error('Invalid worker ledger');
+    }
+    for (const [id, stored] of Object.entries(value.workers)) {
+      if (!validId(id) || !stored || typeof stored !== 'object') throw new Error('Invalid worker entry');
+      const entry = emptyEntry();
+      for (const name of Object.keys(SERIES)) {
+        const series = stored[name];
+        if (!series || typeof series !== 'object' || Array.isArray(series)) throw new Error('Invalid worker buckets');
+        for (const [start, counts] of Object.entries(series)) {
+          const at = Number(start);
+          if (!Number.isSafeInteger(at) || at <= 0 || String(at) !== start ||
+              !Array.isArray(counts) || counts.length !== FIELDS.length ||
+              counts.some((n, i) => !Number.isSafeInteger(n) || n < 0 || n > LIMITS[i])) {
+            throw new Error('Invalid worker counts');
           }
+          entry[name].set(at, counts);
         }
-        loaded.set(id, entry);
       }
-    } catch (_) { /* A missing or unreadable ledger starts empty. */ }
+      loaded.set(id, entry);
+    }
     return loaded;
+  }
+
+  function read() {
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isFile() && !(st.mode & 0o077) && st.size <= MAX_BYTES) {
+        return decode(JSON.parse(fs.readFileSync(file, 'utf8')));
+      }
+    } catch (_) {}
+    // Preserve the last valid snapshot for local summaries. The save path
+    // always re-reads disk and merges only pending increments after repair.
+    return saved;
   }
 
   function prune(ids, current) {
@@ -77,8 +93,9 @@ function createWorkerUsage({file, now = Date.now, flushMs = 5000, maxIds = 1000}
     if (!unsaved.size) return;
     const current = now();
     flushedAt = current;
-    try {
-      const merged = read();
+    prune(unsaved, current);
+    const next = saveCounts(file, MAX_BYTES, source => {
+      const merged = decode(source);
       for (const [id, entry] of unsaved) {
         if (!merged.has(id)) merged.set(id, emptyEntry());
         add(merged.get(id), entry);
@@ -87,14 +104,15 @@ function createWorkerUsage({file, now = Date.now, flushMs = 5000, maxIds = 1000}
       const workers = {};
       for (const [id, entry] of merged) workers[id] = {fine: Object.fromEntries(entry.fine), coarse: Object.fromEntries(entry.coarse)};
       const raw = JSON.stringify({version: 1, workers}) + '\n';
-      if (Buffer.byteLength(raw) > MAX_BYTES) return;
-      const temporary = path.join(path.dirname(file), `.usage-${crypto.randomBytes(12).toString('hex')}.tmp`);
-      try {
-        fs.writeFileSync(temporary, raw, {mode: 0o600, flag: 'wx'});
-        fs.renameSync(temporary, file);
-        saved = merged; loadedAt = current; unsaved = new Map();
-      } finally { try { fs.unlinkSync(temporary); } catch (_) {} }
-    } catch (_) { /* Kept in memory and retried with the next save. */ }
+      return {raw, merged};
+    }, 'workers');
+    if (!next) {
+      if (flushMs > 0) { timer = setTimeout(flush, Math.max(1000, flushMs)); timer.unref(); }
+      return;
+    }
+    saved = next;
+    loadedAt = current;
+    unsaved = new Map();
   }
 
   function record(id, event = {}) {

@@ -76,7 +76,14 @@ function providerBody(account) {
     limits: account.windows.filter(w => !['5h', '1w'].includes(w.label)).map(w => ({
       kind: 'weekly_scoped', percent: Math.round((100 - w.remaining) * 10) / 10,
       resets_at: w.resetsAt, scope: {model: {display_name: w.label}},
-    }))};
+    })),
+    // Banked limit resets, in Anthropic's own shape, so a client that reads
+    // Claude usage through the hub can show them. Grant ids are not exposed.
+    ...(Array.isArray(account.resetGrants) ? {cedar_ember: {grants: account.resetGrants.map(grant => ({
+      label: grant.label, type: grant.type, resets_total: grant.resetsTotal, resets_left: grant.resetsLeft,
+      starts_at: grant.startsAt, ends_at: grant.expiresAt, clears: grant.clears, paused: grant.paused,
+      usable_now: grant.usableNow, use_requires_limit: grant.requiresLimit, unavailable_reason: grant.unavailableReason,
+    }))}} : {})};
 }
 
 // Pause body: {id, minutes} pauses for that long, {id, until} pauses until an

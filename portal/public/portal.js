@@ -35,7 +35,81 @@ function timeUntil(value, now = Date.now()) {
   const [major, minor] = hours < 24 ? [`${hours}h`, minutes % 60 && `${minutes % 60}m`] : [`${Math.floor(hours / 24)}d`, hours % 24 && `${hours % 24}h`];
   return minor ? `${major} ${minor}` : major;
 }
+const ACCOUNT_PROVIDER_ORDER = ['codex', 'claude', 'antigravity', 'xai'];
+function compareAccountIdentity(left, right) {
+  const leftRank = ACCOUNT_PROVIDER_ORDER.indexOf(left.provider), rightRank = ACCOUNT_PROVIDER_ORDER.indexOf(right.provider);
+  const rankDiff = (leftRank === -1 ? ACCOUNT_PROVIDER_ORDER.length : leftRank) - (rightRank === -1 ? ACCOUNT_PROVIDER_ORDER.length : rightRank);
+  if (rankDiff !== 0) return rankDiff;
+  if (left.provider !== right.provider) return String(left.provider || '').localeCompare(String(right.provider || ''));
+  const leftName = String(left.displayName || left.email || '').toLowerCase();
+  const rightName = String(right.displayName || right.email || '').toLowerCase();
+  if (leftName !== rightName) return leftName.localeCompare(rightName);
+  return String(left.email || '').localeCompare(String(right.email || '')) || String(left.id || '').localeCompare(String(right.id || ''));
+}
+function quotaRemaining(usageAccount) {
+  const windows = usageAccount?.windows;
+  if (!Array.isArray(windows) || !windows.length) return Infinity;
+  const primary = windows.find(item => item.label === '1w') || windows.find(item => item.label === '1mo');
+  if (primary && typeof primary.remaining === 'number' && Number.isFinite(primary.remaining)) return primary.remaining;
+  const values = windows.map(item => item.remaining).filter(value => typeof value === 'number' && Number.isFinite(value));
+  return values.length ? Math.min(...values) : Infinity;
+}
+function sortConnectedAccounts(accounts, usageById, mode = 'reset', now = Date.now()) {
+  const resetAt = account => {
+    const usage = usageById.get(account.usageId || account.id);
+    const reset = usage ? nextReset(usage, now) : null;
+    return reset ? Date.parse(reset.resetsAt) : Infinity;
+  };
+  const remaining = account => quotaRemaining(usageById.get(account.usageId || account.id));
+  const attention = (left, right) => Number(Boolean(right.needsAttention)) - Number(Boolean(left.needsAttention));
+  const providerEarliest = new Map();
+  if (mode === 'provider') {
+    for (const account of accounts) {
+      const time = resetAt(account);
+      const current = providerEarliest.get(account.provider);
+      if (current === undefined || time < current) providerEarliest.set(account.provider, time);
+    }
+  }
+  return [...accounts].sort((left, right) => {
+    if (mode === 'provider' && left.provider !== right.provider) {
+      const earliestDiff = providerEarliest.get(left.provider) - providerEarliest.get(right.provider);
+      if (earliestDiff !== 0) return earliestDiff;
+      const leftRank = ACCOUNT_PROVIDER_ORDER.indexOf(left.provider), rightRank = ACCOUNT_PROVIDER_ORDER.indexOf(right.provider);
+      const rankDiff = (leftRank === -1 ? ACCOUNT_PROVIDER_ORDER.length : leftRank) - (rightRank === -1 ? ACCOUNT_PROVIDER_ORDER.length : rightRank);
+      if (rankDiff !== 0) return rankDiff;
+      return String(left.provider || '').localeCompare(String(right.provider || ''));
+    }
+    const attentionDiff = attention(left, right);
+    if (attentionDiff !== 0) return attentionDiff;
+    if (mode === 'quota') {
+      const remDiff = remaining(left) - remaining(right);
+      if (remDiff !== 0) return remDiff;
+    }
+    const leftReset = resetAt(left), rightReset = resetAt(right);
+    if (leftReset !== rightReset) return leftReset - rightReset;
+    return compareAccountIdentity(left, right);
+  });
+}
 const csrf = document.querySelector('meta[name="hub-csrf"]').content;
+const formatShortDate = value => {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.valueOf()) ? '' : new Intl.DateTimeFormat(undefined,
+    {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}).format(parsed);
+};
+const BASIS_NAMES = {'1w': 'Weekly', '1mo': 'Monthly', '5h': '5-hour'};
+function buildQuotaMeter(remaining, label) {
+  const tone = remaining <= 10 ? 'low' : remaining <= 30 ? 'medium' : 'good';
+  const meter = document.createElement('progress');
+  meter.className = `usage-bar ${tone}`;
+  meter.max = 100; meter.value = remaining; meter.setAttribute('aria-label', label);
+  const percent = document.createElement('strong');
+  percent.className = `usage-percent ${tone}`;
+  percent.textContent = `${remaining}%`;
+  return [meter, percent];
+}
+const latestUsageById = new Map();
+let latestUsageLoaded = false;
+let latestUsageError = false;
 async function post(path, body) {
   const headers = {'X-Hub-CSRF': csrf};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -352,11 +426,7 @@ if (usageList && refreshUsage) {
     if (className) node.className = className;
     return node;
   };
-  const date = value => {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.valueOf()) ? '' : new Intl.DateTimeFormat(undefined,
-      {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}).format(parsed);
-  };
+  const date = formatShortDate;
   // Grants expire at midnight UTC; show that calendar date rather than the
   // previous evening in the viewer's time zone.
   const day = value => {
@@ -422,12 +492,7 @@ if (usageList && refreshUsage) {
   const planBase = provider => provider === 'codex' ? 'Plus' : provider === 'claude' ? 'Pro' : 'base plan';
   const multiple = value => `${Number(value.toFixed(2))}×`;
   const planSizeLabel = account => account.planSize ? `${multiple(account.planSize)} size` : 'Size unknown';
-  function quotaMeter(remaining, label) {
-    const tone = remaining <= 10 ? 'low' : remaining <= 30 ? 'medium' : 'good';
-    const meter = element('progress', undefined, `usage-bar ${tone}`);
-    meter.max = 100; meter.value = remaining; meter.setAttribute('aria-label', label);
-    return [meter, element('strong', `${remaining}%`, `usage-percent ${tone}`)];
-  }
+  const quotaMeter = buildQuotaMeter;
   // A large plan at 50% has more quota left than a small one at 50%, so the
   // overall figure weights each account's remaining percentage by plan size.
   function overallSummary(accounts) {
@@ -456,7 +521,7 @@ if (usageList && refreshUsage) {
     }
     return block;
   }
-  const basisNames = {'1w': 'Weekly', '1mo': 'Monthly', '5h': '5-hour'};
+  const basisNames = BASIS_NAMES;
   function providerFacts(accounts) {
     const first = accounts[0];
     const resetTimes = new Map();
@@ -519,6 +584,10 @@ if (usageList && refreshUsage) {
     const meta = element('div', undefined, 'usage-meta');
     if (account.bankedResets !== null) meta.append(element('span', `${account.bankedResets} banked ${account.bankedResets === 1 ? 'reset' : 'resets'}`));
     for (const expiry of account.resetExpirations) if (date(expiry)) meta.append(element('span', `Reset expires ${date(expiry)}`));
+    for (const grant of account.resetGrants || []) {
+      const notes = [grant.paused ? 'paused' : null, grant.requiresLimit ? 'usable at a limit' : null].filter(Boolean);
+      if (notes.length) meta.append(element('span', `${grant.label || 'Banked reset'}: ${notes.join(', ')}`));
+    }
     if (meta.childNodes.length) metrics.append(meta);
     const credits = creditsBlock(account, shared);
     if (credits) metrics.append(credits);
@@ -637,8 +706,17 @@ if (usageList && refreshUsage) {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Usage is temporarily unavailable.');
       renderPeople(data.people);
+      latestUsageById.clear();
+      for (const account of data.accounts || []) latestUsageById.set(account.id, account);
+      latestUsageLoaded = true;
+      latestUsageError = false;
       usageData = data; renderUsage(data);
-    } catch (error) { usageList.replaceChildren(element('p', error.message, 'error')); }
+      document.dispatchEvent(new Event('hub:usage-updated'));
+    } catch (error) {
+      latestUsageError = true;
+      usageList.replaceChildren(element('p', error.message, 'error'));
+      document.dispatchEvent(new Event('hub:usage-updated'));
+    }
     finally { refreshUsage.disabled = false; }
   }
   refreshUsage.addEventListener('click', () => loadUsage(true));
@@ -751,59 +829,176 @@ if (providerForm) {
 const ownedAccounts = document.querySelector('#owned-accounts');
 if (ownedAccounts) {
   const ownedStatus = document.querySelector('#owned-status');
+  const accountsSortWrap = document.querySelector('#accounts-sort');
+  const ACCOUNTS_SORT_KEY = 'hub-accounts-sort';
   const element = (tag,text,className) => {const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(className)n.className=className;return n;};
-  let ownedShown='',ownedRequest=0,ownedTimer;
+  let accountsSort = 'reset';
+  try {
+    const saved = localStorage.getItem(ACCOUNTS_SORT_KEY);
+    if (saved === 'reset' || saved === 'quota' || saved === 'provider') accountsSort = saved;
+  } catch (_) { /* Storage may be blocked. */ }
+  let ownedData = null, ownedShown = '', ownedRequest = 0, ownedTimer;
+  if (accountsSortWrap) {
+    for (const [value, label] of [['reset', 'Next reset'], ['provider', 'By provider'], ['quota', 'Lowest quota']]) {
+      const choice = element('button', label); choice.type = 'button'; choice.dataset.sort = value;
+      choice.addEventListener('click', () => {
+        accountsSort = value;
+        try { localStorage.setItem(ACCOUNTS_SORT_KEY, value); } catch (_) { /* The choice lasts until the page closes. */ }
+        if (ownedData) renderOwned(ownedData, true);
+      });
+      accountsSortWrap.append(choice);
+    }
+  }
+  function limitsSignature(accounts) {
+    return accounts.map(account => {
+      const usage = latestUsageById.get(account.usageId || account.id);
+      return usage ? [usage.id, usage.plan, usage.renewsAt, usage.stale, usage.usageReported, usage.windows] : null;
+    });
+  }
+  function ownedCard(account, version, showProviderInTitle) {
+    const usage = latestUsageById.get(account.usageId || account.id);
+    const row = element('section', undefined, 'owned-card');
+    const main = element('div', undefined, 'owned-card-main');
+    const details = element('div', undefined, 'owned-identity');
+    const title = element('div', undefined, 'provider-title');
+    const name = account.displayName || account.email;
+    const label = element('strong', showProviderInTitle ? `${providerName(account.provider)} · ${name}` : name);
+    label.title = account.email;
+    title.append(providerLogo(account.provider), label);
+    details.append(title);
+    if (account.displayName && account.displayName !== account.email) details.append(element('p', account.email, 'note'));
+    const meta = element('div', undefined, 'usage-details owned-meta');
+    if (usage?.plan) meta.append(element('span', usage.plan.replace(/\b\w/g, c => c.toUpperCase()), 'plan-pill'));
+    const sharingText = account.visibility === 'team' ? 'Shared with team'
+      : account.visibility === 'personal' ? 'Personal · only you' : 'Custom team access';
+    meta.append(element('span', !account.owned && account.owner ? `${sharingText} · added by ${account.owner}` : sharingText));
+    const renewalDate = usage?.renewsAt && formatShortDate(usage.renewsAt);
+    if (renewalDate) {
+      const renewal = element('span', `↻ ${renewalDate}`, 'plan-renewal');
+      renewal.title = 'Plan renewal date';
+      meta.append(renewal);
+    }
+    details.append(meta);
+    const reset = usage ? nextReset(usage) : null;
+    if (reset) {
+      const urgent = !account.pausedUntil && reset.remaining > 20 && Date.parse(reset.resetsAt) - Date.now() <= 86400000;
+      const note = element('p', `${BASIS_NAMES[reset.label] || reset.label} resets in ${timeUntil(reset.resetsAt)}${urgent ? ` · ${reset.remaining}% unused` : ''}`, `next-reset${urgent ? ' urgent' : ''}`);
+      note.title = `Resets ${formatShortDate(reset.resetsAt)}`;
+      details.append(note);
+    }
+    if (account.needsAttention) {
+      details.append(element('p', account.owned !== false
+        ? 'Authentication needs attention. Reconnect this account to restore access.'
+        : `Authentication needs attention. Ask ${account.owner || 'its owner'} to reconnect this account.`, 'error'));
+    } else if (account.checking) {
+      details.append(element('p', 'Reconnected. Checking the new sign-in…', 'note'));
+    }
+    const limits = element('div', undefined, 'owned-limits');
+    if (usage?.windows?.length) {
+      for (const item of usage.windows) {
+        const barRow = element('div', undefined, 'usage-row');
+        barRow.append(element('span', item.label, 'usage-period'));
+        barRow.append(...buildQuotaMeter(item.remaining, `${item.label} remaining`));
+        if (item.resetsAt && formatShortDate(item.resetsAt)) barRow.append(element('span', `Resets ${formatShortDate(item.resetsAt)}`, 'usage-reset'));
+        limits.append(barRow);
+      }
+      if (usage.stale) limits.append(element('p', `Stale${usage.checkedAt ? ' · ' + formatShortDate(usage.checkedAt) : ''}`, 'usage-checked'));
+    } else if (usage?.usageReported === false) {
+      limits.append(element('p', `${providerName(account.provider)} does not report remaining quota to the hub.`, 'usage-unavailable'));
+    } else if (usage) {
+      limits.append(element('p', 'Usage is currently unavailable.', 'usage-unavailable'));
+    } else if (!latestUsageLoaded) {
+      limits.append(element('p', latestUsageError ? 'Limits are currently unavailable.' : 'Loading limits…', 'usage-unavailable'));
+    } else {
+      limits.append(element('p', 'Not in your active routing.', 'usage-unavailable'));
+    }
+    main.append(details, limits);
+    row.append(main);
+    const hasPause = account.canPause !== false;
+    const hasOwnerControls = account.owned !== false;
+    if (hasPause || hasOwnerControls) {
+      const footer = element('div', undefined, 'owned-actions');
+      if (hasPause) footer.append(pauseControls(account, ownedStatus));
+      if (hasOwnerControls) {
+        const controls = element('div', undefined, 'member-actions');
+        if (reconnectProviderAccount && Object.hasOwn(PROVIDER_NAMES, account.provider)) {
+          const reconnect = element('button', 'Reconnect', account.needsAttention ? '' : 'secondary'); reconnect.type = 'button';
+          reconnect.addEventListener('click', async () => {
+            reconnect.disabled = true; ownedStatus.textContent = '';
+            try { await reconnectProviderAccount(account); }
+            finally { reconnect.disabled = false; }
+          });
+          controls.append(reconnect);
+        }
+        for (const [visibility, actionLabel] of [['personal', 'Keep personal'], ['team', 'Share with team']]) {
+          const button = element('button', actionLabel, 'secondary'); button.type = 'button';
+          button.disabled = account.visibility === visibility;
+          button.addEventListener('click', async () => {
+            button.disabled = true; ownedStatus.textContent = '';
+            try {
+              await post('/portal/accounts/sharing', {id: account.id, visibility, version});
+              ownedStatus.textContent = visibility === 'team' ? 'Account shared with the team.' : 'Account is personal; team access was removed.';
+              document.dispatchEvent(new Event('hub:accounts-changed'));
+            } catch (error) { ownedStatus.textContent = error.message; try { await loadOwned(); } catch (_) { button.disabled = false; } }
+          });
+          controls.append(button);
+        }
+        footer.append(controls);
+      }
+      row.append(footer);
+    }
+    return row;
+  }
+  function renderOwned(data, force = false) {
+    const all = [...(data.accounts || []), ...(data.sharedAccounts || [])];
+    const shown = JSON.stringify([data, accountsSort, latestUsageLoaded, latestUsageError, limitsSignature(all)]);
+    if (!force && (shown === ownedShown || (ownedAccounts.contains(document.activeElement) && document.activeElement.matches('input,select,textarea')))) return;
+    ownedShown = shown;
+    ownedAccounts.replaceChildren();
+    if (accountsSortWrap) {
+      accountsSortWrap.hidden = all.length <= 1;
+      for (const choice of accountsSortWrap.children) choice.setAttribute('aria-pressed', String(choice.dataset.sort === accountsSort));
+    }
+    if (!all.length) { ownedAccounts.append(element('p', 'No connected accounts yet.', 'note')); return; }
+    const ordered = sortConnectedAccounts(all, latestUsageById, accountsSort);
+    if (accountsSort === 'provider') {
+      const groups = new Map();
+      for (const account of ordered) {
+        if (!groups.has(account.provider)) groups.set(account.provider, []);
+        groups.get(account.provider).push(account);
+      }
+      for (const [provider, accounts] of groups) {
+        const group = element('div', undefined, 'owned-group');
+        const heading = element('div', undefined, 'provider-heading');
+        heading.append(providerLogo(provider), element('h4', providerName(provider)), element('span', String(accounts.length), 'provider-count'));
+        group.append(heading);
+        for (const account of accounts) group.append(ownedCard(account, data.version, false));
+        ownedAccounts.append(group);
+      }
+      return;
+    }
+    for (const account of ordered) ownedAccounts.append(ownedCard(account, data.version, true));
+  }
   // background: a periodic refresh. It leaves the list alone when nothing changed
   // or while someone is filling in a field, so it never interrupts them.
-  async function loadOwned(background=false) {
-    const request=++ownedRequest;
-    const response=await fetch('/portal/accounts/mine',{credentials:'same-origin',cache:'no-store'});const data=await response.json();
-    if(request!==ownedRequest)return;
-    if(!response.ok)throw new Error(data.error || 'Account settings are unavailable.');
-    scheduleOwned(data.accounts.some(account=>account.needsAttention||account.checking)?5000:30000);
-    const shown=JSON.stringify(data);
-    if(background && (shown===ownedShown || (ownedAccounts.contains(document.activeElement) && document.activeElement.matches('input,select,textarea'))))return;
-    ownedShown=shown;
-    ownedAccounts.replaceChildren();
-    if(!data.accounts.length)ownedAccounts.append(element('p','You have not connected an account yet.','note'));
-    for(const account of data.accounts) {
-      const row=element('section',undefined,'owned-card');const details=element('div');
-      const provider=providerName(account.provider);
-      const title=element('div',undefined,'provider-title');
-      title.append(providerLogo(account.provider),element('strong',`${provider} · ${account.displayName || account.email}`));details.append(title);
-      if(account.displayName)details.append(element('p',account.email,'note'));
-      details.append(element('p',account.visibility==='team'?'Shared with team':account.visibility==='personal'?'Personal · only you':'Custom team access','note'));
-      if(account.needsAttention)details.append(element('p','Authentication needs attention. Reconnect this account to restore access.','error'));
-      else if(account.checking)details.append(element('p','Reconnected. Checking the new sign-in…','note'));
-      details.append(pauseControls(account,ownedStatus));
-      const controls=element('div',undefined,'member-actions');
-      if(reconnectProviderAccount && Object.hasOwn(PROVIDER_NAMES, account.provider)) {
-        const reconnect=element('button','Reconnect',account.needsAttention?'':'secondary');reconnect.type='button';
-        reconnect.addEventListener('click',async()=>{reconnect.disabled=true;ownedStatus.textContent='';
-          try{await reconnectProviderAccount(account);}
-          finally{reconnect.disabled=false;}});
-        controls.append(reconnect);
-      }
-      for(const [visibility,label] of [['personal','Keep personal'],['team','Share with team']]) {
-        const button=element('button',label,'secondary');button.type='button';
-        button.disabled=account.visibility===visibility;
-        button.addEventListener('click',async()=>{button.disabled=true;ownedStatus.textContent='';try{
-          await post('/portal/accounts/sharing',{id:account.id,visibility,version:data.version});
-          ownedStatus.textContent=visibility==='team'?'Account shared with the team.':'Account is personal; team access was removed.';
-          document.dispatchEvent(new Event('hub:accounts-changed'));
-        }catch(error){ownedStatus.textContent=error.message;try{await loadOwned();}catch(_){button.disabled=false;}}});
-        controls.append(button);
-      }
-      row.append(details,controls);ownedAccounts.append(row);
-    }
+  async function loadOwned(background = false) {
+    const request = ++ownedRequest;
+    const response = await fetch('/portal/accounts/mine', {credentials: 'same-origin', cache: 'no-store'}); const data = await response.json();
+    if (request !== ownedRequest) return;
+    if (!response.ok) throw new Error(data.error || 'Account settings are unavailable.');
+    const all = [...(data.accounts || []), ...(data.sharedAccounts || [])];
+    scheduleOwned(all.some(account => account.needsAttention || account.checking) ? 5000 : 30000);
+    ownedData = data;
+    renderOwned(data, !background);
   }
   function scheduleOwned(delay) {clearTimeout(ownedTimer);ownedTimer=setTimeout(refreshOwned,delay);}
   function refreshOwned() {
     if(document.hidden)return scheduleOwned(30000);
     loadOwned(true).catch(()=>scheduleOwned(30000)); // Keep the last list through a brief outage.
   }
-  const reloadOwned=()=>loadOwned().catch(error=>{ownedShown='';ownedAccounts.replaceChildren(element('p',error.message,'error'));scheduleOwned(30000);});
+  const reloadOwned=()=>loadOwned().catch(error=>{ownedData=null;ownedShown='';ownedAccounts.replaceChildren(element('p',error.message,'error'));scheduleOwned(30000);});
   document.addEventListener('hub:accounts-changed',reloadOwned);
+  document.addEventListener('hub:usage-updated',()=>{if(ownedData)renderOwned(ownedData,false);});
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOwned();});
   reloadOwned();
 }

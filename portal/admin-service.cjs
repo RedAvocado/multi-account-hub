@@ -98,6 +98,19 @@ function authStateResetter(authDir, {request = http.request, pause = ms => new P
 }
 
 const MAX_PAUSE_MS = 30 * 24 * 60 * 60 * 1000;
+const PROVIDER_ORDER = ['codex', 'claude', 'antigravity', 'xai'];
+const usageAccountId = account => crypto.createHash('sha256').update(JSON.stringify([account.id, account.provider, account.email])).digest('hex');
+function compareAccounts(left, right) {
+  if (left.disabled !== right.disabled) return left.disabled ? 1 : -1;
+  const leftRank = PROVIDER_ORDER.indexOf(left.provider), rightRank = PROVIDER_ORDER.indexOf(right.provider);
+  const rankDiff = (leftRank === -1 ? PROVIDER_ORDER.length : leftRank) - (rightRank === -1 ? PROVIDER_ORDER.length : rightRank);
+  if (rankDiff !== 0) return rankDiff;
+  if (left.provider !== right.provider) return left.provider.localeCompare(right.provider);
+  const leftName = (left.displayName || left.email).toLowerCase(), rightName = (right.displayName || right.email).toLowerCase();
+  if (leftName !== rightName) return leftName.localeCompare(rightName);
+  if (left.email !== right.email) return left.email.localeCompare(right.email);
+  return left.id.localeCompare(right.id);
+}
 // Routing identities that are not members (the worker pool, see workers/).
 // They follow the team's shared accounts and can never own or hold a personal
 // account, so they are left out wherever the router is compared with members.
@@ -209,7 +222,7 @@ function createAdministration({directory, authDir, management = managementClient
         owner, visibility, personal: visibility === 'personal', pausedUntil: pause ? new Date(pause.until).toISOString() : null,
         pausedBy: pause ? pause.by : null});
     }
-    return accounts;
+    return accounts.sort(compareAccounts);
   }
   function gatewayDocument() {
     const config = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
@@ -467,16 +480,28 @@ function createAdministration({directory, authDir, management = managementClient
           if(state?.version===1 && state.accounts && typeof state.accounts==='object')health=state.accounts;
         }
       } catch (_) { /* Monitoring is optional and must not block account settings. */ }
-      return {version:data.version,accounts:data.accounts.filter(account=>account.owner===identity.name && !account.disabled)
-        .map(account=>{
-          const check=health[crypto.createHash('sha256').update(account.id).digest('hex')];
-          if(check?.incident!==true)return {...account,needsAttention:false,checking:false};
+      const member=data.users.find(user=>user.name===identity.name &&
+        (!identity.email || user.email?.toLowerCase()===identity.email.toLowerCase()));
+      const isAdmin=member?.enabled===true && member?.role==='admin';
+      const allowedIds=new Set(member?.enabled===true && member?.editable && Array.isArray(member.accounts)?member.accounts:[]);
+      const enrich=(account,{owned,canPause,exposeId})=>{
+        const usageId=usageAccountId(account);
+        const check=health[crypto.createHash('sha256').update(account.id).digest('hex')];
+        let needsAttention=false, checking=false;
+        if(check?.incident===true) {
           // The sign-in was replaced after the monitor's last check, so its verdict
           // is about the old one. The monitor looks at the new one within a minute.
-          let checking=false;
           try {checking=Number.isFinite(check.fileMtime) && fs.statSync(path.join(authDir,account.id)).mtimeMs>check.fileMtime;} catch (_) {}
-          return {...account,needsAttention:!checking,checking};
-        })};
+          needsAttention=!checking;
+        }
+        return {...account, id:exposeId?account.id:usageId, usageId, owned, canPause, needsAttention, checking};
+      };
+      const accounts=data.accounts.filter(account=>account.owner===identity.name && !account.disabled)
+        .map(account=>enrich(account,{owned:true,canPause:true,exposeId:true}));
+      const sharedAccounts=data.accounts.filter(account=>account.owner!==identity.name && !account.disabled &&
+        !account.personal && (isAdmin || allowedIds.has(account.id)))
+        .map(account=>enrich(account,{owned:false,canPause:isAdmin,exposeId:isAdmin}));
+      return {version:data.version,accounts,sharedAccounts};
     });
   }
 

@@ -213,3 +213,65 @@ test('a reconnect restores the new sign-in when the proxy saves its old copy ove
     assert.deepEqual(fs.readdirSync(authDir),['riley.json']);
   } finally {fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+test('mine includes shared team accounts with proper permissions, hides others personal accounts, and sorts by provider and name', async () => {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'hub-mine-shared-'));
+  const authDir=path.join(directory,'auth');fs.mkdirSync(authDir);
+  const files={
+    'claude-a.json':{type:'claude',email:'account8@example.test'},
+    'hub-claude-b.json':{type:'claude',email:'account1@example.test'},
+    'codex-team-1.json':{type:'codex',email:'account9@example.test'},
+    'hub-codex-2.json':{type:'codex',email:'account2@example.test'},
+    'hub-antigravity-1.json':{type:'antigravity',email:'account7@example.test'},
+    'hub-antigravity-2.json':{type:'antigravity',email:'account6@example.test'},
+    'hub-antigravity-old.json':{type:'antigravity',email:'account5@example.test',disabled:true},
+  };
+  for (const [name,data] of Object.entries(files)) fs.writeFileSync(path.join(authDir,name),JSON.stringify(data),{mode:0o600});
+  fs.writeFileSync(path.join(directory,'account-ownership.json'),JSON.stringify({version:1,accounts:{
+    'claude-a.json':{owner:'sam',visibility:'team'},
+    'hub-claude-b.json':{owner:'sam',visibility:'team'},
+    'codex-team-1.json':{owner:'sam',visibility:'team'},
+    'hub-codex-2.json':{owner:'sam',visibility:'team'},
+    'hub-antigravity-1.json':{owner:'robin',visibility:'team'},
+    'hub-antigravity-2.json':{owner:'robin',visibility:'personal'},
+    'hub-antigravity-old.json':{owner:'robin',visibility:'team'},
+  }}));
+  const users=[
+    {name:'sam',email:'account4@example.test',enabled:true,role:'admin'},
+    {name:'robin',email:'account3@example.test',enabled:true,role:'admin'},
+    {name:'alex',email:'account0@example.test',enabled:true,role:'member'},
+  ];
+  fs.writeFileSync(path.join(directory,'gateway-users.json'),JSON.stringify({users}));
+  const shared=['id=claude-a.json','id=hub-claude-b.json','id=codex-team-1.json','id=hub-codex-2.json','id=hub-antigravity-1.json'];
+  const config={enabled:true,users:[
+    {name:'sam',primary:shared,access:[]},
+    {name:'robin',primary:[...shared,'id=hub-antigravity-2.json'],access:[]},
+    {name:'alex',primary:['id=hub-antigravity-1.json'],access:[]},
+  ]};
+  const admin=createAdministration({directory,authDir,management:async()=>structuredClone(config)});
+  try {
+    // Active accounts sort by provider (codex, claude, antigravity) then email, with disabled last.
+    const snap=await admin.snapshot();
+    assert.deepEqual(snap.accounts.map(a=>a.id),[
+      'hub-codex-2.json','codex-team-1.json','hub-claude-b.json','claude-a.json',
+      'hub-antigravity-2.json','hub-antigravity-1.json','hub-antigravity-old.json',
+    ]);
+    // Admin sees owned accounts + active shared accounts owned by others (never others' personal or disabled accounts).
+    const samMine=await admin.mine({name:'sam',email:'account4@example.test'});
+    assert.deepEqual(samMine.accounts.map(a=>a.id),['hub-codex-2.json','codex-team-1.json','hub-claude-b.json','claude-a.json']);
+    assert.ok(samMine.accounts.every(a=>a.owned===true && a.canPause===true && /^[a-f0-9]{64}$/.test(a.usageId)));
+    assert.deepEqual(samMine.sharedAccounts.map(a=>a.id),['hub-antigravity-1.json']);
+    assert.equal(samMine.sharedAccounts[0].owned,false);
+    assert.equal(samMine.sharedAccounts[0].canPause,true);
+    assert.equal(samMine.sharedAccounts[0].owner,'robin');
+    assert.equal(samMine.sharedAccounts[0].usageId,crypto.createHash('sha256').update(JSON.stringify(['hub-antigravity-1.json','antigravity','account7@example.test'])).digest('hex'));
+    // Member sees only assigned shared accounts without raw filenames or pause permission.
+    const alexMine=await admin.mine({name:'alex',email:'account0@example.test'});
+    assert.deepEqual(alexMine.accounts,[]);
+    assert.equal(alexMine.sharedAccounts.length,1);
+    assert.equal(alexMine.sharedAccounts[0].email,'account7@example.test');
+    assert.equal(alexMine.sharedAccounts[0].canPause,false);
+    assert.equal(alexMine.sharedAccounts[0].id,alexMine.sharedAccounts[0].usageId);
+    assert.notEqual(alexMine.sharedAccounts[0].id,'hub-antigravity-1.json');
+  } finally {fs.rmSync(directory,{recursive:true,force:true});}
+});

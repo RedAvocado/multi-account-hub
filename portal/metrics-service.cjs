@@ -3,8 +3,8 @@
 // Durable, merge-safe latency, traffic, and concurrency analytics ledger.
 // Records aggregate counts and log-spaced latency histograms in fine (5m) and
 // coarse (1h) buckets. Never stores prompts, responses, headers, IPs, or user
-// identities. Two gateways running side by side during a zero-downtime deploy
-// merge cleanly on flush without losing each other's observations.
+// identities. Writers re-read before merging and retry detected
+// concurrent replacements. The final check and rename are not a lock.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -270,18 +270,30 @@ function validBandKey(key, bands) {
   return PROVIDERS.has(key.slice(0, sep)) && bands.includes(key.slice(sep + 1));
 }
 
+// A committed bucket is immutable. readFile copies any bucket being
+// written and prune only removes map entries. Cache only compact JSON that
+// we have generated here. Never splice raw text from disk into a snapshot.
+const bucketJSON = new WeakMap();
+function encodeBucket(bucket) {
+  const cached = bucketJSON.get(bucket);
+  if (cached !== undefined) return cached;
+  const models = {};
+  for (const [key, stat] of bucket.models) models[key] = encodeModelStat(stat);
+  const conc = {};
+  for (const [key, stat] of bucket.conc) conc[key] = encodeBandStat(stat);
+  const users = {};
+  for (const [key, stat] of bucket.users) users[key] = encodeBandStat(stat);
+  const raw = JSON.stringify({m: models, c: conc, u: users, a: [...bucket.actors].slice(0, MAX_ACTORS_PER_BUCKET)});
+  bucketJSON.set(bucket, raw);
+  return raw;
+}
+
 function serializeSeries(map) {
-  const out = {};
+  const entries = [];
   for (const [stamp, bucket] of map) {
-    const models = {};
-    for (const [key, stat] of bucket.models) models[key] = encodeModelStat(stat);
-    const conc = {};
-    for (const [key, stat] of bucket.conc) conc[key] = encodeBandStat(stat);
-    const users = {};
-    for (const [key, stat] of bucket.users) users[key] = encodeBandStat(stat);
-    out[String(stamp)] = {m: models, c: conc, u: users, a: [...bucket.actors].slice(0, MAX_ACTORS_PER_BUCKET)};
+    entries.push(JSON.stringify(String(stamp)) + ':' + encodeBucket(bucket));
   }
-  return out;
+  return '{' + entries.join(',') + '}';
 }
 
 function deserializeSeries(raw) {
@@ -345,7 +357,13 @@ function pctDelta(current, previous) {
   return Math.round(((current - previous) / previous) * 1000) / 10;
 }
 
-function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
+const {fileVersion, publish, mergeExclusive} = require('./ledger-publisher.cjs');
+
+const {Worker, parentPort, workerData} = require('node:worker_threads');
+const PREPARE = Symbol('prepare');
+const GATEWAY = Symbol('gateway');
+
+function createMetrics({directory, now = Date.now, flushMs = 5000} = {}, role) {
   if (typeof directory !== 'string' || !directory) throw new Error('Metrics directory is required');
   const file = path.join(directory, 'metrics-history.json');
   const memberUsageFile = path.join(directory, 'member-usage.json');
@@ -353,17 +371,43 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
 
   let saved = {fine: new Map(), coarse: new Map(), startedAt: null};
   let unsaved = {fine: new Map(), coarse: new Map()};
-  let loadedAt = -Infinity, knownMtime = null, flushedAt = -Infinity, timer = null;
+  let loadedAt = -Infinity, knownVersion = null, flushedAt = -Infinity, timer = null;
   let legacyCache = {loadedAt: -Infinity, mtime: null, buckets: new Map(), workerFine: new Map(), workerCoarse: new Map()};
 
-  function readFile() {
+  // Reuse our last committed snapshot only after comparing the entire file.
+  // A draining worker can replace it with a same-size file in the same tick.
+  let lastWrite = null;
+
+  function readFile(merge = null) {
     const empty = {fine: new Map(), coarse: new Map(), startedAt: null};
+    // Skip a flush on transient read failure. Only a missing file starts an
+    // empty ledger. Keep pending counts available for the next flush.
+    const invalid = merge ? null : empty;
+    let exists = false;
     try {
       const stat = fs.lstatSync(file);
-      if (!stat.isFile() || (stat.mode & 0o077) || stat.size > MAX_BYTES) return empty;
-      knownMtime = stat.mtimeMs;
-      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (value?.version !== 1) return empty;
+      exists = true;
+      if (!stat.isFile() || (stat.mode & 0o077) || stat.size > MAX_BYTES) return invalid;
+      if (merge) merge.version = fileVersion(stat);
+      else knownVersion = fileVersion(stat);
+      const raw = fs.readFileSync(file, 'utf8');
+      if (merge && lastWrite && lastWrite.raw === raw) {
+        const {fine, coarse, startedAt} = lastWrite.state;
+        // Only buckets with pending changes need a private copy. Mutating a
+        // shared bucket would double-count on retry after a failed rename.
+        const next = {fine: new Map(fine), coarse: new Map(coarse), startedAt};
+        for (const name of Object.keys(SERIES)) {
+          for (const stamp of unsaved[name].keys()) {
+            const bucket = next[name].get(stamp);
+            if (bucket) next[name].set(stamp, structuredClone(bucket));
+          }
+        }
+        return next;
+      }
+      const value = JSON.parse(raw);
+      if (value?.version !== 1) return invalid;
+      if (merge && (!value.fine || !value.coarse || typeof value.fine !== 'object' ||
+          typeof value.coarse !== 'object' || Array.isArray(value.fine) || Array.isArray(value.coarse))) return invalid;
       const fine = deserializeSeries(value.fine);
       const coarse = deserializeSeries(value.coarse);
       let startedAt = Number.isSafeInteger(value.startedAt) && value.startedAt > 0 ? value.startedAt : null;
@@ -373,8 +417,8 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
         }
       }
       return {fine, coarse, startedAt};
-    } catch (_) {
-      return empty;
+    } catch (error) {
+      return !exists && error?.code === 'ENOENT' ? empty : invalid;
     }
   }
 
@@ -383,7 +427,7 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
     if (!force && current - loadedAt >= 0 && current - loadedAt < 2000) return saved;
     let changed = force;
     if (!changed) {
-      try { changed = fs.statSync(file).mtimeMs !== knownMtime; } catch (_) { changed = knownMtime !== null; }
+      try { changed = fileVersion(fs.statSync(file)) !== knownVersion; } catch (_) { changed = knownVersion !== null; }
     }
     loadedAt = current;
     if (changed || loadedAt === -Infinity || !saved.fine.size && !saved.coarse.size) {
@@ -402,43 +446,175 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
   }
 
   function flush() {
+    if (job) reclaim();
     if (timer) { clearTimeout(timer); timer = null; }
     if (!unsaved.fine.size && !unsaved.coarse.size) return;
     const current = now();
     flushedAt = current;
     try {
-      const merged = readFile();
-      for (const name of Object.keys(SERIES)) {
-        for (const [stamp, bucket] of unsaved[name]) {
-          let dest = merged[name].get(stamp);
-          if (!dest) { dest = emptyBucket(); merged[name].set(stamp, dest); }
-          mergeBucket(dest, bucket);
-        }
+      // Limit pending buckets to the existing retention windows during prolonged I/O failures.
+      prune(unsaved, current);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (tryFlush(current)) return;
       }
-      prune(merged, current);
-      if (!merged.startedAt) merged.startedAt = current;
-      const payload = {
-        version: 1,
-        startedAt: merged.startedAt,
-        fine: serializeSeries(merged.fine),
-        coarse: serializeSeries(merged.coarse),
-      };
-      const raw = JSON.stringify(payload) + '\n';
-      if (Buffer.byteLength(raw) > MAX_BYTES) return;
-      const temporary = path.join(directory, `.metrics-history-${crypto.randomBytes(12).toString('hex')}.tmp`);
-      try {
-        fs.writeFileSync(temporary, raw, {mode: 0o600, flag: 'wx'});
-        fs.renameSync(temporary, file);
-        saved = merged;
-        loadedAt = current;
-        try { knownMtime = fs.statSync(file).mtimeMs; } catch (_) { knownMtime = null; }
-        unsaved = {fine: new Map(), coarse: new Map()};
-      } finally {
-        try { fs.unlinkSync(temporary); } catch (_) {}
-      }
-    } catch (_) { /* Metrics must never disrupt requests. */ }
+      if (!mergeExclusive(file, commit => tryFlush(current, commit))) counters.failed++;
+    } catch (_) { counters.failed++; /* Retain the delta without interrupting requests. */ }
   }
 
+  // The dedicated writer stages without holding the publication lock.
+  // If another writer has committed since this read, re-merge the delta.
+  function prepare(current) {
+    const source = {version: null};
+    const merged = readFile(source);
+    if (!merged) return null;
+    for (const name of Object.keys(SERIES)) {
+      for (const [stamp, bucket] of unsaved[name]) {
+        let dest = merged[name].get(stamp);
+        if (!dest) { dest = emptyBucket(); merged[name].set(stamp, dest); }
+        mergeBucket(dest, bucket);
+      }
+    }
+    prune(merged, current);
+    if (!merged.startedAt) merged.startedAt = current;
+    const raw = '{"version":1,"startedAt":' + JSON.stringify(merged.startedAt) +
+      ',"fine":' + serializeSeries(merged.fine) +
+      ',"coarse":' + serializeSeries(merged.coarse) + '}\n';
+    if (Buffer.byteLength(raw) > MAX_BYTES) return null;
+    return {raw, merged, source};
+  }
+
+  function tryFlush(current, commit) {
+    const prepared = prepare(current);
+    if (!prepared) return true;
+    const {raw, merged, source} = prepared;
+    const temporary = path.join(directory, `.metrics-history-${crypto.randomBytes(12).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(temporary, raw, {mode: 0o600, flag: 'wx'});
+      if (!(commit ? commit(temporary, source.version) : publish(file, temporary, source.version))) return false;
+      lastWrite = {raw, state: merged};
+      saved = merged;
+      loadedAt = current;
+      try { knownVersion = fileVersion(fs.statSync(file)); } catch (_) { knownVersion = null; }
+      unsaved = {fine: new Map(), coarse: new Map()};
+    } finally {
+      try { fs.unlinkSync(temporary); } catch (_) {}
+    }
+    return true;
+  }
+
+  // Only the main thread may publish. It keeps the full delta until rename
+  // succeeds. A worker receives bounded aggregate buckets and an empty file.
+  // It can neither create nor publish a late result after shutdown or a retry.
+  if (role === PREPARE) {
+    return ({delta, current, id, ino, dev}) => {
+      unsaved = delta;
+      const snapshot = prepare(current);
+      if (!snapshot) return null;
+      const {raw, merged, source} = snapshot;
+      const fd = fs.openSync(tempPath(id), fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+      try {
+        const st = fs.fstatSync(fd);
+        if (st.ino !== ino || st.dev !== dev || st.size || !st.isFile() || st.nlink !== 1) return null;
+        fs.writeFileSync(fd, raw);
+      } finally { fs.closeSync(fd); }
+      // The cached copy can be reused only on a full content match, even
+      // when the main thread discards this result without publishing it.
+      lastWrite = {raw, state: merged};
+      return {version: source.version, size: Buffer.byteLength(raw)};
+    };
+  }
+
+  function tempPath(id) { return path.join(directory, '.metrics-history-' + id + '.tmp'); }
+  const counters = {commits: 0, conflicts: 0, retries: 0, failed: 0, fallback: 0};
+  let writer = null, job = null;
+  function cancelStage() {
+    clearTimeout(job.timeout);
+    if (job.created) { try { fs.unlinkSync(tempPath(job.id)); } catch (_) {} }
+  }
+  function reclaim() {
+    const older = job.delta;
+    cancelStage();
+    job = null;
+    for (const name of Object.keys(SERIES)) {
+      for (const [stamp, fresh] of unsaved[name]) {
+        const prev = older[name].get(stamp);
+        if (prev) mergeBucket(prev, fresh);
+        else older[name].set(stamp, fresh);
+      }
+    }
+    unsaved = older;
+  }
+  function disableWriter() {
+    if (!writer) return;
+    const prev = writer;
+    writer = null;
+    counters.fallback++;
+    prev.terminate().catch(() => {});
+    if (job) flush();
+  }
+  function dispatch(delta, current, attempt, id = crypto.randomBytes(12).toString('hex')) {
+    job = {id, delta, current, attempt};
+    try {
+      const fd = fs.openSync(tempPath(id), 'wx', 0o600);
+      job.created = true;
+      let st;
+      try { st = fs.fstatSync(fd); } finally { fs.closeSync(fd); }
+      job.ino = st.ino;
+      job.dev = st.dev;
+      job.timeout = setTimeout(disableWriter, 10000);
+      job.timeout.unref();
+      writer.postMessage({id, delta, current, ino: st.ino, dev: st.dev});
+    } catch (_) { disableWriter(); }
+  }
+  function finish({id, result}) {
+    if (!job || job.id !== id) return;
+    try {
+      if (!result) throw new Error('snapshot unavailable');
+      const name = tempPath(id);
+      // Avoid taking a lock for known-stale background results. The final
+      // comparison and staging-file identity checks run under ownership.
+      const fresh = fs.lstatSync(file, {throwIfNoEntry: false});
+      if (fileVersion(fresh) !== result.version || !publish(file, name, result.version, () => {
+        const st = fs.lstatSync(name);
+        if (!st.isFile() || st.ino !== job.ino || st.dev !== job.dev || st.nlink !== 1 ||
+            (st.mode & 0o777) !== 0o600 || st.size !== result.size || !st.size || st.size > MAX_BYTES) {
+          throw new Error('invalid staged snapshot');
+        }
+      })) {
+        counters.conflicts++;
+        if (job.attempt >= 3) throw new Error('concurrent replacement');
+        counters.retries++;
+        cancelStage();
+        dispatch(job.delta, job.current, job.attempt + 1);
+        return;
+      }
+      clearTimeout(job.timeout);
+      job = null;
+      counters.commits++;
+    } catch (_) {
+      counters.failed++;
+      reclaim();
+    }
+    if (unsaved.fine.size || unsaved.coarse.size) schedule();
+  }
+  function schedule() {
+    if (timer || job) return;
+    timer = setTimeout(save, flushMs);
+    timer.unref();
+  }
+  function save() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (job) return;
+    if (!writer) { flush(); return; }
+    const current = now();
+    prune(unsaved, current);
+    if (!unsaved.fine.size && !unsaved.coarse.size) return;
+    const delta = unsaved;
+    const id = crypto.randomBytes(12).toString('hex');
+    flushedAt = current;
+    unsaved = {fine: new Map(), coarse: new Map()};
+    dispatch(delta, current, 1, id);
+  }
   function record(event = {}) {
     try {
       if (event.operation === 'count_tokens') return;
@@ -498,8 +674,8 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
         mergeBucket(bucket, once);
       }
 
-      if (current - flushedAt >= flushMs || current < flushedAt) flush();
-      else if (!timer) { timer = setTimeout(flush, flushMs); timer.unref(); }
+      if (current - flushedAt >= flushMs || current < flushedAt) save();
+      else schedule();
     } catch (_) { /* Counting must never interrupt requests. */ }
   }
 
@@ -940,6 +1116,21 @@ function createMetrics({directory, now = Date.now, flushMs = 5000} = {}) {
     };
   }
 
+  if (role === GATEWAY) {
+    if (process.env.HUB_BACKGROUND_METRICS !== '0') {
+      try {
+        writer = new Worker(__filename, {workerData: {task: 'hub-metrics-prepare-v1', directory},
+          env: {}, execArgv: [], resourceLimits: {maxOldGenerationSizeMb: 256}});
+        writer.on('message', finish);
+        writer.on('error', disableWriter);
+        writer.on('exit', disableWriter);
+        writer.on('messageerror', disableWriter);
+        writer.unref();
+      } catch (_) { counters.fallback++; }
+    }
+    return {record, flush, queryPublished: publishedAnalytics(directory, now),
+      status: () => ({background: !!writer, pending: !!job, ...counters})};
+  }
   return {record, flush, query};
 }
 
@@ -1054,7 +1245,89 @@ function buildInsights({summary, byConcurrency, byActiveUsers, legacyByActiveUse
   return insights.slice(0, 3);
 }
 
+// The worker admin dashboard needs only these three fields. Query published
+// files separately from the writer. The normal portal query stays synchronous.
+function publishedAnalytics(directory, now) {
+  const pending = new Map();
+  let reader = null, idle = null, closing = false;
+
+  function retire(w, exited = false) {
+    if (reader !== w) return;
+    clearTimeout(idle);
+    for (const q of pending.values()) { clearTimeout(q.timer); q.resolve(null); }
+    pending.clear();
+    if (exited) { reader = null; closing = false; }
+    else if (!closing) {
+      closing = true; // No replacement until this thread has exited.
+      w.terminate().catch(() => {});
+    }
+  }
+  function start() {
+    const w = new Worker(__filename, {workerData: {task: 'hub-metrics-read-v1', directory},
+      env: {}, execArgv: [], resourceLimits: {maxOldGenerationSizeMb: 256}});
+    reader = w;
+    w.on('error', () => retire(w));
+    w.on('messageerror', () => retire(w));
+    w.once('exit', () => retire(w, true));
+    w.on('message', ({key, result}) => {
+      const q = pending.get(key);
+      if (reader !== w || !q) return;
+      pending.delete(key);
+      clearTimeout(q.timer);
+      q.resolve(result);
+      if (!pending.size) {
+        idle = setTimeout(() => retire(w), 7500);
+        idle.unref();
+      }
+    });
+    w.unref();
+    return w;
+  }
+  return ({range = '24h', provider = 'all', model = 'all'} = {}) => {
+    if (closing || process.env.HUB_BACKGROUND_METRICS === '0' ||
+        ![range, provider, model].every(s => typeof s === 'string' && s.length <= 120)) return Promise.resolve(null);
+    const key = JSON.stringify([range, provider, model]);
+    if (pending.has(key)) return pending.get(key).promise;
+    // One read thread, at most four distinct filters including the running one.
+    if (pending.size >= 4) return Promise.resolve(null);
+    clearTimeout(idle);
+    let w;
+    try { w = reader || start(); } catch (_) { return Promise.resolve(null); }
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    const timer = setTimeout(() => retire(w), 3000);
+    pending.set(key, {promise, resolve, timer});
+    try { w.postMessage({key, filters: {range, provider, model}, current: now()}); }
+    catch (_) { retire(w); }
+    return promise;
+  };
+}
+
+if (parentPort && workerData?.task === 'hub-metrics-read-v1') {
+  let clock;
+  const store = createMetrics({directory: workerData.directory, now: () => clock});
+  parentPort.on('message', ({key, filters, current}) => {
+    clock = current;
+    let result = null;
+    try {
+      const {summary, providers, insights} = store.query(filters);
+      result = {summary, providers, insights};
+    } catch (_) {}
+    parentPort.postMessage({key, result});
+  });
+}
+
+if (parentPort && workerData?.task === 'hub-metrics-prepare-v1') {
+  const stage = createMetrics({directory: workerData.directory}, PREPARE);
+  parentPort.on('message', message => {
+    let result = null;
+    try { result = stage(message); } catch (_) {}
+    parentPort.postMessage({id: message.id, result});
+  });
+}
+
 module.exports = {
+  createGatewayMetrics: opts => createMetrics(opts, GATEWAY),
   createMetrics,
   percentile,
   histIndex,

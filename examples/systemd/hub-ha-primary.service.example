@@ -1,0 +1,16 @@
+# Optional primary watcher. Requires a separately provisioned standby.
+[Unit]
+Description=Multi-Account Hub primary failover watcher
+After=hub@gateway.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/share/hub-ha/primary.py watch
+Restart=always
+RestartSec=5
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+UnsetEnvironment=SSH_AUTH_SOCK
+
+[Install]
+WantedBy=default.target

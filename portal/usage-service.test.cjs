@@ -218,10 +218,10 @@ test('shared Claude quota keeps profile details local and writes private state',
   const routing = createUsage({admin, authDir, management, details: false, now: () => now});
   const rich = await detailed.getForUser({name: 'member', email: 'member@example.com'});
   assert.equal(rich.accounts[0].plan, 'Ultra');
-  assert.deepEqual(calls, ['https://api.anthropic.com/api/oauth/usage', 'https://api.anthropic.com/api/oauth/profile']);
+  assert.deepEqual(calls, ['https://api.anthropic.com/api/oauth/usage?cedar_ember=1', 'https://api.anthropic.com/api/oauth/profile']);
   const snapshot = await routing.getForRouting();
   assert.equal(snapshot.accounts[account.id].windows[0].remaining, 75);
-  assert.deepEqual(calls, ['https://api.anthropic.com/api/oauth/usage', 'https://api.anthropic.com/api/oauth/profile'],
+  assert.deepEqual(calls, ['https://api.anthropic.com/api/oauth/usage?cedar_ember=1', 'https://api.anthropic.com/api/oauth/profile'],
     'routing reuses only the quota read and does not inherit website profile enrichment');
   const cacheDirectory = path.join(authDir, '.claude-usage-cache');
   const cache = fs.readdirSync(cacheDirectory).find(name => name.endsWith('.json'));
@@ -234,7 +234,7 @@ test('shared Claude quota keeps profile details local and writes private state',
   assert.equal(calls.length, 2, 'client refreshes must not repeat optional profile reads');
   now += 30000;
   assert.equal((await detailed.getForUser({name: 'member', email: 'member@example.com'})).accounts[0].plan, 'Ultra');
-  assert.equal(calls.filter(url => url.endsWith('/usage')).length, 2, 'quota refreshes still run once a minute');
+  assert.equal(calls.filter(url => url.includes('/oauth/usage')).length, 2, 'quota refreshes still run once a minute');
   assert.equal(calls.filter(url => url.endsWith('/profile')).length, 1, 'plan metadata is cached independently for fifteen minutes');
   now += 60000; failQuota = true;
   const stale = await detailed.getForUser({name: 'member', email: 'member@example.com'});

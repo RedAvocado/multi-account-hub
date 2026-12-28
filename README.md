@@ -87,6 +87,30 @@ What the hub adds:
 | `watchdog.py`, `portal/run-monitor.cjs` | Availability checks, account sign-in health and Discord alerts. |
 | `onboarding/`, `scripts/configure-t3-usage.cjs` | Client setup the hub serves with its own address filled in. |
 
+### Gateway performance and accounting
+
+The gateway forwards the original WebSocket frames. Its observer can use
+[optional Rust helpers](rust/README.md) to decode metadata, classify event
+batches and coordinate usage updates while old and new workers overlap.
+Install the helpers on each target architecture before enabling them.
+With no native modules installed, the JavaScript observer still works.
+Concurrent processes need the native publisher on every writer to share
+the same lock.
+
+Background workers prepare metrics and filter large model lists. The
+gateway reserves activity files asynchronously. Diagnostics expose queue
+pressure, failures and fallback counts. For troubleshooting, set
+`HUB_BACKGROUND_METRICS=0`, `HUB_BACKGROUND_CATALOG=0` or
+`HUB_PREPARE_ACTIVITY=0` independently before starting a worker.
+
+The [example proxy configuration](examples/guarded-config.example.yaml)
+enables Zstandard for eligible Codex HTTP request bodies of at least
+262,144 bytes when compression reduces size. The proxy can retry once in
+plain JSON on HTTP 400 or 415. Existing installations must update their
+private configuration separately. The example keeps upstream WebSocket
+reuse and incremental forwarding off. Model selection and session affinity
+remain independent of compression.
+
 ### Choosing an account
 
 New sessions use a weighted choice among the member's permitted, available
@@ -166,9 +190,25 @@ share a stable provider request ID, so retries cannot spend the same credit twic
 Transient failures and `nothing_to_reset` retry within the remaining minute;
 provider retry hints are honored. Discord reports confirmed redemptions,
 unavailable credits and missed expirations through the existing durable outbox.
+On any day with a scheduled redemption, Discord also gets one summary at 9:00 AM
+Mountain time (or at the first refresh after that, if the monitor was down)
+listing each account's redemption and expiry time.
 If the provider has nothing to reset, the credit can still expire unused.
 Only a confirmed successful reset followed by verified usable quota clears a
 routing cooldown. This service never buys credits or interrupts model streams.
+
+Claude banked limit resets are shown the same way. The hub reads them with
+each Claude usage read (`/api/oauth/usage?cedar_ember=1`) and shows them on the
+website, in `/v1/usage` (`bankedResets`, `resetExpirations[]`, `resetGrants[]`)
+and, in Anthropic's own `cedar_ember` shape, to clients that read Claude usage
+through the hub. They cannot be redeemed by the hub, the API or Claude Code:
+sign in to the account at claude.ai/settings/usage and click "Reset for free".
+So the monitor reminds instead. Discord gets a 9:00 AM Mountain digest on days
+a Claude reset expires, then reminders 30, 10 and 5 minutes before each
+expiry, each with that link. A reset redeemed by hand stops its reminders at
+the next usage reading. Grants come from the usage service's shared readings,
+so reminders add no provider reads for accounts the hub polls. State is kept in
+`claude-reset-watcher.json`.
 
 Discord also gets a notice each time a connected account's weekly or monthly
 limit resets: on schedule, through a banked reset, or early by the provider. It
@@ -257,6 +297,9 @@ cd ~/.local/share/cliproxy-hub
 npm ci --prefix portal --ignore-scripts --no-audit --no-fund
 python3 scripts/build-upstream.py
 ```
+
+For native inspection and coordinated usage writes, follow the
+[staging build and tests](rust/README.md) before starting the gateway.
 
 Copy the artifacts from `.build/upstream-*/artifacts`:
 
@@ -525,6 +568,38 @@ Changes apply to new requests, and requests already streaming may finish. To
 retire an account, set `"disabled": true` in its file in `~/.cli-proxy-api`.
 If a Codex account reports `token_invalidated`, sign it in again.
 
+### When the hub was down
+
+```bash
+python3 scripts/hub-diagnose.py --incident          # the latest watchdog incident
+python3 scripts/hub-diagnose.py --since 16:00 --until 16:20
+python3 scripts/hub-diagnose.py --since=-30m
+```
+
+This prints a minute-by-minute timeline and names the most likely layer:
+tunnel or internet, the proxy, a gateway stall, provider errors, or load on
+the Mac. It draws on these sources, none of which hold keys or request bodies:
+
+- `diagnostics/watchdog-*.jsonl`: every minute, each check's result, timing and
+  reason, the tunnel's edge connections, host load, memory and swap, and the
+  hub processes' CPU and memory. While something fails it also records TCP
+  connection states on the hub ports and the busiest processes.
+- `diagnostics/gateway-*.jsonl`: every 15 seconds, gateway event-loop delay,
+  in-flight requests, open sockets, proxy connect time and request outcomes,
+  plus one line for each failed request saying how it failed.
+- `~/.cli-proxy-api/logs/main.log`: the proxy's own log (`observability.logs`
+  in `guarded-config.yaml`, capped at 300 MB).
+- `diagnostics/cloudflared.log`: tunnel drops and reconnects.
+- `watchdog-cron.log`: incidents, failing checks with reasons, and service
+  restarts with launchd's exit reason.
+
+Diagnostics are kept for 14 days. Discord alerts name the reason for each
+failing check, and the recovery notice says how long the problem lasted.
+
+Replace the proxy binary with a new file (write it beside the old one, then
+`mv`), never by copying over it. macOS kills a running program whose file is
+modified in place (`OS_REASON_CODESIGNING`), which drops every open stream.
+
 ### Usage API
 
 `GET /v1/usage` on the hub address, with a member's hub API key, returns every
@@ -543,7 +618,8 @@ Each entry in `accounts` has:
 | `id`, `provider`, `email`, `plan` | Which account (`id` is an opaque hash). |
 | `windows[]` | `label` (`5h`, `1w`, `1mo`, or a Claude model family), `remaining` percent, and `resetsAt`. |
 | `burnRates` | Quota percentage points used per 10 minutes, hour and day (`tenMinutes`, `hour`, `day`), each with `percent`, `observedSeconds` and `windowSeconds`; `basis` names the window measured. `percent` is `null` until five minutes are observed. |
-| `bankedResets`, `resetExpirations[]` | Codex banked resets and when each expires. |
+| `bankedResets`, `resetExpirations[]` | Codex and Claude banked resets and when each expires. |
+| `resetGrants[]` | Claude only: each banked reset grant (`label`, `resetsLeft`, `expiresAt`, `clears`, `usableNow`, `requiresLimit`, `paused`). |
 | `renewsAt` | When the subscription renews, if known. |
 | `credits` | `balance`, `usable`, and `grants[]` with each grant's `remaining`, `granted` and `expiresAt` (Codex); Claude reports `extraUsage` instead. |
 | `checkedAt`, `stale` | When the provider was last read; `stale` means the latest read failed or is old. |

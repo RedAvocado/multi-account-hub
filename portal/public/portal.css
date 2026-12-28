@@ -317,10 +317,22 @@ label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .p
 }
 
 /* Accounts, members, computers: rounded list rows on a tint */
+.accounts-header { margin: 28px 0 12px; }
+.accounts-header .subheading { margin: 0; }
+.owned-group + .owned-group { margin-top: 22px; }
 .owned-card, .device-card, .member-card { background: var(--fill); border-radius: 16px; padding: 16px 18px; margin: 0 0 8px; transition: background-color .15s; }
+.owned-card:last-child { margin-bottom: 0; }
 .owned-card p, .device-card p { margin: 2px 0 0; }
 .owned-card strong, .device-card strong, .member-card h3 { color: var(--heading); font-weight: 600; }
+.owned-card-main { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(240px, 1.15fr); gap: 12px 20px; align-items: start; }
+.owned-identity, .owned-limits { min-width: 0; }
+.owned-meta { margin-top: 4px; }
+.owned-card .next-reset { margin-top: 8px; }
+.owned-limits .usage-unavailable, .owned-limits .usage-checked { margin-top: 4px; }
+.owned-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-top: 12px; }
+.owned-actions .member-actions, .owned-actions .pause-controls { margin-top: 0; }
 .owned-card .member-actions { margin-top: 12px; }
+.owned-card .owned-actions .member-actions { margin-top: 0; }
 .device-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .device-card p, .member-card p { color: var(--muted); font-size: 12.5px; }
 .member-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
@@ -336,6 +348,9 @@ label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .p
 .member-actions button, .device-card button { height: 32px; padding: 0 14px; font-size: 13px; }
 #admin-status { color: var(--good-ink); }
 
+@media (max-width: 720px) {
+  .owned-card-main { grid-template-columns: 1fr; gap: 10px; }
+}
 @media (max-width: 640px) {
   body { padding: 0 16px 40px; }
   .topbar { margin: 0 -16px; padding: 10px 16px; column-gap: 8px; row-gap: 10px; }
@@ -401,4 +416,7 @@ input[readonly] { opacity: .7; }
 .otp-result p { margin: 0 0 10px; }
 .otp-code { font-size: 20px; letter-spacing: .12em; color: var(--text); background: transparent; padding: 0; user-select: all; }
 .password-state { font-size: 12px; }
+@media (max-width: 720px) {
+  .owned-card-main { grid-template-columns: 1fr; gap: 10px; }
+}
 @media (max-width: 640px) { .allow-card .fields { grid-template-columns: 1fr; } }

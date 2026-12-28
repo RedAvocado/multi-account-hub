@@ -102,10 +102,14 @@ function loadHubConfig(directory) {
   });
 }
 
-// Setup scripts are served with the hub's own addresses filled in.
-function renderClientScript(text, config) {
-  return text.replaceAll('__HUB_ORIGIN__', config.hubUrl)
-    .replace('/* __HUB_ALTERNATE_ORIGINS__ */', config.alternateUrls.map(value => JSON.stringify(value)).join(', '));
+// Setup scripts are served with the hub's own addresses filled in. The address
+// the script was downloaded from comes first, so a member who uses an alternate
+// address is connected to that address; any other host falls back to hubUrl.
+function renderClientScript(text, config, host) {
+  const origins = [config.hubUrl, ...config.alternateUrls];
+  const primary = origins.find(value => new URL(value).host === host) ?? config.hubUrl;
+  return text.replaceAll('__HUB_ORIGIN__', primary)
+    .replace('/* __HUB_ALTERNATE_ORIGINS__ */', origins.filter(value => value !== primary).map(value => JSON.stringify(value)).join(', '));
 }
 
 module.exports = {loadHubConfig, renderClientScript, DEFAULT_LABEL_PREFIX};

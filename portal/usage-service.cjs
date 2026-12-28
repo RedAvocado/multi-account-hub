@@ -5,6 +5,7 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const {createResetCredits, ResetError, CREDIT_URL, sanitizeCredits} = require('./reset-credit-service.cjs');
+const {STATUS_URL: CLAUDE_STATUS_URL, parseResetStatus, publicResets} = require('./claude-reset-service.cjs');
 
 const MAX_AGE = 30 * 1000;
 const RETRY_DELAY = 60 * 1000;
@@ -134,7 +135,7 @@ function parseCodex(body, {precise = false} = {}) {
   return {plan, windows, bankedResets: Number.isSafeInteger(count) && count >= 0 && count <= 1000 ? count : null,
     resetExpirations: [], renewsAt: null, credits: parseCodexCredits(body)};
 }
-function parseClaude(body, {precise = false} = {}) {
+function parseClaude(body, {precise = false, resetStatus = parseResetStatus(body)} = {}) {
   const windows = [];
   for (const [key, label] of [['five_hour','5h'], ['seven_day','1w'], ['seven_day_opus','Opus'],
     ['seven_day_sonnet','Sonnet'], ['seven_day_cowork','Cowork'], ['iguana_necktie','Fable']]) {
@@ -154,7 +155,8 @@ function parseClaude(body, {precise = false} = {}) {
       const index = windows.findIndex(x => x.label === 'Fable'); if (index >= 0) windows[index] = entry; else windows.push(entry);
     }
   }
-  return {plan: null, windows, bankedResets: null, resetExpirations: [], renewsAt: null, credits: parseClaudeCredits(body)};
+  // Banked limit resets come with the same read (cedar_ember=1).
+  return {plan: null, windows, ...publicResets(resetStatus), renewsAt: null, credits: parseClaudeCredits(body)};
 }
 
 // Gemini quota from Google. Accounts on newer tiers report Gemini buckets in
@@ -546,14 +548,21 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       const {index, header} = accountContext(account, files);
       header['User-Agent'] = 'claude-cli/2.1.280 (external, cli)';
       header['anthropic-beta'] = 'oauth-2025-04-20';
-      const body = await upstream(index, 'https://api.anthropic.com/api/oauth/usage', header);
-      const value = parseClaude(body, {precise: true});
-      if (!value.windows.length) throw new Error('no usage data');
+      const body = await upstream(index, CLAUDE_STATUS_URL, header);
+      // Evaluate expirations once so the monitor and member view agree at the boundary.
       const attemptedAt = now();
+      const status = parseResetStatus(body, attemptedAt);
+      const value = parseClaude(body, {precise: true, resetStatus: status});
+      if (!value.windows.length) throw new Error('no usage data');
+      // Reset grants with their ids, for the monitor's reset watcher only.
+      // They stay outside `value`, which is returned to members.
+      const five = body?.five_hour?.utilization;
+      const resets = status ? {...status, fiveHour: typeof five === 'number' && Number.isFinite(five) ? five : null} : null;
       const nextReset = Math.min(...value.windows.map(window => Date.parse(window.resetsAt))
         .filter(reset => Number.isFinite(reset) && reset > attemptedAt));
       const record = {value, checkedAt: attemptedAt, attemptedAt,
-        nextAttemptAt: Math.min(attemptedAt + SHARED_SUCCESS_INTERVAL, nextReset), failed: false, failureCount: 0};
+        nextAttemptAt: Math.min(attemptedAt + SHARED_SUCCESS_INTERVAL, nextReset), failed: false, failureCount: 0,
+        ...(resets ? {resets} : {})};
       // A successful upstream read is useful only if every process can see it.
       if (!writeShared(key, record)) {
         return {value: locked?.value || null, checkedAt: locked?.checkedAt || null,
@@ -569,7 +578,7 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
       const delay = error?.rateLimited ? Math.max(exponential, error.retryAfterMs || COOLDOWN_FLOOR) : COOLDOWN_FLOOR;
       const record = {value: previous?.value || null, checkedAt: previous?.checkedAt || null, attemptedAt,
         nextAttemptAt: attemptedAt + Math.min(delay, COOLDOWN_MAX), failed: true, failureCount,
-        rateLimited: error?.rateLimited === true};
+        rateLimited: error?.rateLimited === true, ...(previous?.resets ? {resets: previous.resets} : {})};
       writeShared(key, record);
       return record;
     } finally { await release(); }
@@ -840,4 +849,4 @@ function createUsage({admin, authDir, management = managementClient(authDir), no
   return {getForUser, listForUser, sourceIdForUser, getPlanSnapshot, resetCredits, getForRouting, invalidateAccount};
 }
 
-module.exports = {byWeeklyReset, createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};
+module.exports = {byWeeklyReset, SHARED_DIRECTORY, createUsage, parseCodex, parseClaude, parseGoogle, parseGoogleAccount, parseCreditGrants, claudePlan, planSize, DEFAULT_PLAN_SIZES, managementClient};

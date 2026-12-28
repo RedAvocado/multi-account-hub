@@ -36,6 +36,10 @@ test('hub.json supports a website hub and a Tailscale-only hub', () => {
   assert.throws(() => loadHubConfig(fs.mkdtempSync(path.join(os.tmpdir(), 'hub-config-missing-'))), /hub\.json is missing/);
   assert.equal(renderClientScript("const HUB = ['__HUB_ORIGIN__', /* __HUB_ALTERNATE_ORIGINS__ */];", website),
     'const HUB = [\'https://hub.example.com\', "https://old.example.com"];');
+  assert.equal(renderClientScript("const HUB = ['__HUB_ORIGIN__', /* __HUB_ALTERNATE_ORIGINS__ */];", website, 'old.example.com'),
+    'const HUB = [\'https://old.example.com\', "https://hub.example.com"];');
+  assert.equal(renderClientScript("const HUB = ['__HUB_ORIGIN__', /* __HUB_ALTERNATE_ORIGINS__ */];", website, 'evil.example.com'),
+    'const HUB = [\'https://hub.example.com\', "https://old.example.com"];');
 });
 
 test('a hub without a website serves the API and setup scripts but no portal routes', async () => {

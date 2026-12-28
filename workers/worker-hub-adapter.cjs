@@ -215,11 +215,13 @@ function createWorkerHubAdapter({
     let gatewayData = null;
     if (metrics) {
       try {
-        gatewayData = metrics.query({
+        const filters = {
           range,
           provider: query.provider || 'all',
           model: query.model || 'all',
-        });
+        };
+        gatewayData = typeof metrics.queryPublished === 'function'
+          ? await metrics.queryPublished(filters) : metrics.query(filters);
       } catch (_) {
         gatewayData = null;
       }

@@ -8,7 +8,221 @@ const {parseErrorReason} = require('./error-reason.cjs');
 const GEMINI_PATH = /^\/v1beta\/models\/(gemini-[A-Za-z0-9._-]{1,120}):(generateContent|streamGenerateContent|countTokens)$/;
 const VALID_MODEL = /^[A-Za-z0-9._:/-]{1,120}$/;
 const MAX_DEFLATE_BYTES = 256 * 1024;
+const DECODED_OVERSIZE = MAX_DEFLATE_BYTES * 2 + 1;
 const DEFLATE_TAIL = Buffer.from([0x00, 0x00, 0xff, 0xff]);
+
+// Optional acceleration for skipped JSON and passive WebSocket unmasking.
+// JS retains the parser state and determines the fields to capture.
+// A gateway-only reload rechecks the opt-in. No path comes from an environment
+// variable or from client data.
+const MIN_NATIVE_BYTES = 1024;
+const scanStatus = {
+  enabled: false, loaded: false, calls: 0, fallbacks: 0, bytes: 0,
+  unmaskLoaded: false, unmaskCalls: 0, unmaskedBytes: 0,
+  wsLoaded: false, wsBatches: 0, wsDeltas: 0, wsCompressed: 0, wsOther: 0, wsSingles: 0, wsFaults: 0,
+  wsClientLoaded: false, wsClientCalls: 0, wsClientCompressed: 0, wsClientBytes: 0, wsClientFaults: 0,
+  wsClientDecoded: 0, wsClientOversize: 0,
+  wsEventLoaded: false, wsEvents: 0, wsEventDecoded: 0, wsEventOversize: 0, wsEventFaults: 0, wsControls: 0,
+};
+let nativeUnmask = null, nativeBatch = null, nativeClient = null, nativeEvent = null;
+function inspectorStatus() { return {...scanStatus}; }
+
+function loadNativeScanner() {
+  if (process.env.HUB_RUST_INSPECTOR === '0' || typeof process.getuid !== 'function') return null;
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const {createHash} = require('node:crypto');
+  const folder = path.join(__dirname, '..', 'rust');
+  const marker = path.join(folder, 'hub-scan.enabled');
+  const library = path.join(folder, 'hub_scan.node');
+  const uid = process.getuid();
+  const owned = stat => stat.uid === uid && (stat.mode & 0o022) === 0;
+  try {
+    const dir = fs.lstatSync(folder, {throwIfNoEntry: false});
+    if (!dir || !dir.isDirectory() || !owned(dir)) return null;
+    const optIn = fs.lstatSync(marker, {throwIfNoEntry: false});
+    if (!optIn) return null;
+    scanStatus.enabled = true;
+    if (!owned(optIn) || !optIn.isFile() || (optIn.mode & 0o777) !== 0o600 ||
+        (optIn.size !== 64 && optIn.size !== 65)) return null;
+    const expected = fs.readFileSync(marker, 'utf8');
+    if (!/^[0-9a-f]{64}\n?$/.test(expected)) return null;
+    const binary = fs.lstatSync(library);
+    if (!owned(binary) || !binary.isFile() || binary.size === 0 || binary.size > 16 * 1024 * 1024) return null;
+    const actual = createHash('sha256').update(fs.readFileSync(library)).digest('hex');
+    if (actual !== expected.trimEnd()) return null;
+    const {scanSkipped, unmask, wsBatch, wsClient, wsEvent} = require(library);
+    // Check the ABI, including an escape across a chunk boundary.
+    const nested = scanSkipped(Buffer.from('["ok"],0'), 1, 2, false, false);
+    const partial = scanSkipped(Buffer.from('a\\'), 0, 1, true, false);
+    if (nested.offset !== 6 || nested.depth !== 1 || nested.inString !== false || nested.escape !== false ||
+        partial.offset !== 2 || partial.depth !== 1 || partial.inString !== true || partial.escape !== true) return null;
+    if (typeof unmask === 'function') {
+      const wire = Buffer.from([1, 2, 3, 4]);
+      const clear = unmask(wire, 0, 4, 0x04030201, 0);
+      if (!Buffer.isBuffer(clear) || !clear.equals(Buffer.alloc(4)) || wire.readUInt32LE(0) !== 0x04030201) return null;
+      nativeUnmask = unmask;
+      scanStatus.unmaskLoaded = true;
+    }
+    if (typeof wsBatch === 'function' && process.env.HUB_WS_BATCH !== '0') {
+      // Check both packed layouts and the error-preview fallback.
+      const probe = Buffer.from('wTCqViqpLEhVslIqSi0uyM8rTtXLLy0pKC2JL0mtKNFLSc0pSVTSUYLQVkoZmUq1AAA=', 'base64');
+      const stop = Buffer.from('{"type":"response.completed"}');
+      const pair = Buffer.concat([probe, probe]);
+      const terminal = Buffer.concat([Buffer.from([0x81, stop.length]), stop]);
+      const err = Buffer.from('{"type":"error"}');
+      const failure = Buffer.concat([Buffer.from([0x81, err.length]), err]);
+      try {
+        if (wsBatch(pair, 0, pair.length, 255, 1) === 2 * (2 ** 36 + 50 * 65536 + probe.length) &&
+            wsBatch(terminal, 0, terminal.length, 255, 1) === 258 * 2 ** 36 + stop.length * 65536 + terminal.length &&
+            wsBatch(failure, 0, failure.length, 255, 1) === 0) {
+          nativeBatch = wsBatch;
+          scanStatus.wsLoaded = true;
+          if (typeof wsEvent === 'function' && process.env.HUB_WS_EVENT !== '0') {
+            const control = Buffer.from('{"type":"response.output_item.added"}');
+            const framed = Buffer.concat([Buffer.from([0x81, control.length]), control]);
+            const compressedError = zlib.deflateRawSync(err, {finishFlush: zlib.constants.Z_SYNC_FLUSH}).subarray(0, -4);
+            const decoded = wsEvent(compressedError, 0, compressedError.length, 0, true);
+            if (Buffer.isBuffer(decoded) && decoded.equals(err) &&
+                wsEvent(probe, 2, probe.length - 2, 0, true) === 2 ** 20 + 50 &&
+                wsBatch(framed, 0, framed.length, 255, 2) === 261 * 2 ** 36 + control.length * 65536 + framed.length) {
+              nativeEvent = wsEvent;
+              scanStatus.wsEventLoaded = true;
+            }
+          }
+        }
+      } catch (_) { /* Keep the original observer on an ABI mismatch. */ }
+    }
+    if (typeof wsClient === 'function' && process.env.HUB_WS_CLIENT !== '0') {
+      // The masked fixtures encode the same create with a misleading nested model.
+      const plain = Buffer.from('UarRglrth8EI+sCIWufLiE+mxolP6dGeCKSHkkT40I8Isv6ACOXKn0/kh8EI5srZV9WJ2UfnwZ5Gqp/ZTfjR1l7t1o8I9Q==', 'base64');
+      const compressed = Buffer.from('gN6PUgbA8El4ou/WBEBq0GRd7tVgxYmyf1r0MeajjdZ7Oi9VfEJotGNFpFHjQ/JRp10kiPmD749h2i6wvuKk+w==', 'base64');
+      const other = Buffer.from('{"type":"response.cancel","model":"gpt-test"}');
+      const encoded = Buffer.from('qlYqqSxIVbJSKkotLsjPK07VS07MS07NUdJRys1PAdJWSukFJbolqcUlSrUAAA==', 'base64');
+      // Sync-flushed raw DEFLATE stream of 524,289 zero bytes.
+      const oversized = Buffer.concat([Buffer.from('ecc18100000000c3a0f9531fe1025501','hex'),
+        Buffer.alloc(507), Buffer.from([0x1c, 0x03])]);
+      const valid = x => x?.model === 'gpt-test' && x.bytes === 70;
+      try {
+        const decoded = wsClient(encoded, 0, encoded.length, 0, true);
+        if (Buffer.isBuffer(decoded) && decoded.buffer !== encoded.buffer && decoded.equals(other) &&
+            wsClient(oversized, 0, oversized.length, 0, true) === DECODED_OVERSIZE &&
+            valid(wsClient(plain, 0, plain.length, 0xfba5882a, false)) &&
+            valid(wsClient(compressed, 0, compressed.length, 0xfba5882a, true)) &&
+            wsClient(other, 0, other.length, 0, false) === null) {
+          nativeClient = wsClient;
+          scanStatus.wsClientLoaded = true;
+        }
+      } catch (_) { /* The existing client observer remains available. */ }
+    }
+    scanStatus.loaded = true;
+    return scanSkipped;
+  } catch (_) {
+    return null;
+  }
+}
+
+let nativeScan = loadNativeScanner();
+const {isSharedArrayBuffer} = require('node:util').types;
+function canScan(buf) {
+  return nativeScan !== null && buf.length >= MIN_NATIVE_BYTES && buf.length <= 0xffffffff &&
+    !isSharedArrayBuffer(buf.buffer) && !buf.buffer.resizable && !buf.buffer.detached;
+}
+
+function skipNative(buf, start, depth, inString, escape) {
+  try {
+    const next = nativeScan(buf, start, depth, inString, escape);
+    if (next && Number.isSafeInteger(next.offset) && next.offset > start && next.offset <= buf.length &&
+        Number.isSafeInteger(next.depth) && next.depth >= 1 && next.depth <= 0xffffffff &&
+        Math.abs(next.depth - depth) <= next.offset - start && (depth !== 1 || next.depth === 1) &&
+        typeof next.inString === 'boolean' && typeof next.escape === 'boolean' &&
+        (!next.escape || next.inString)) {
+      const last = buf[next.offset - 1];
+      const end = next.depth === 1 && !next.inString;
+      if (end ? (depth === 1 ? last === 0x22 : last === 0x5d || last === 0x7d) : next.offset === buf.length) {
+        scanStatus.calls++;
+        scanStatus.bytes += next.offset - start;
+        return next;
+      }
+    }
+  } catch (_) { /* Resume in JS at exactly the original byte. */ }
+  disableNative();
+  return null;
+}
+
+function disableNative() {
+  nativeScan = null;
+  nativeUnmask = nativeBatch = nativeClient = nativeEvent = null;
+  scanStatus.wsEventLoaded = false;
+  scanStatus.wsClientLoaded = false;
+  scanStatus.wsLoaded = false;
+  scanStatus.loaded = false;
+  scanStatus.unmaskLoaded = false;
+  scanStatus.fallbacks++;
+  try { console.warn('Hub Rust inspector disabled after a scan error. Continuing in JavaScript.'); } catch (_) {}
+}
+
+function unmaskSlice(buf, start, size, key, shift) {
+  if (nativeUnmask && size >= MIN_NATIVE_BYTES && canScan(buf)) {
+    const mask = (key[0] | (key[1] << 8) | (key[2] << 16) | (key[3] << 24)) >>> 0;
+    try {
+      const result = nativeUnmask(buf, start, size, mask, shift);
+      if (Buffer.isBuffer(result) && result.length === size && result.buffer !== buf.buffer) {
+        scanStatus.unmaskCalls++;
+        scanStatus.unmaskedBytes += size;
+        return result;
+      }
+    } catch (_) { /* The original frame is still available. */ }
+    disableNative();
+  }
+  const result = Buffer.allocUnsafe(size);
+  for (let i = 0; i < size; i++) result[i] = buf[start + i] ^ key[(shift + i) & 3];
+  return result;
+}
+
+// Only the internal client observer needs these two fields. Neither this
+// helper nor its caller changes any of the bytes forwarded by the gateway.
+function inspectClient(buf, start, size, key, compressed) {
+  if (buf.length > 0xffffffff || isSharedArrayBuffer(buf.buffer) ||
+      buf.buffer.resizable || buf.buffer.detached) return null;
+  const mask = key ? (key[0] | (key[1] << 8) | (key[2] << 16) | (key[3] << 24)) >>> 0 : 0;
+  try {
+    const hit = nativeClient(buf, start, size, mask, compressed);
+    if (hit === null) return null; // Unsupported input. Continue in the original parser.
+    // A DEFLATE back-reference can produce at most 258 bytes in two bits.
+    // Reject impossible lengths even from the trusted, self-tested helper.
+    const maxBytes = compressed ? (size + DEFLATE_TAIL.length) * 1032 : size;
+    if (compressed && hit === DECODED_OVERSIZE && maxBytes >= DECODED_OVERSIZE) {
+      scanStatus.wsClientOversize++;
+      return DECODED_OVERSIZE; // The existing observer also drops this message.
+    }
+    if (compressed && Buffer.isBuffer(hit) && hit.buffer !== buf.buffer &&
+        hit.length > 0 && hit.length < DECODED_OVERSIZE && hit.length <= maxBytes &&
+        !isSharedArrayBuffer(hit.buffer) && !hit.buffer.resizable && !hit.buffer.detached) {
+      // A valid stream may use an escaped key. Use the
+      // original field inspector on this fresh copy without inflating twice.
+      const inspector = createJsonFieldInspector(['type', 'model']);
+      inspector.feed(hit);
+      scanStatus.wsClientDecoded++;
+      return {fields: inspector.result(), bytes: hit.length};
+    }
+    if (hit && Object.hasOwn(hit, 'bytes') && Object.hasOwn(hit, 'model')) {
+      const {bytes, model} = hit;
+      if (typeof model === 'string' && /^[\x20-\x7e]{0,128}$/.test(model) &&
+          Number.isSafeInteger(bytes) && bytes >= (model ? 37 + model.length : 26) &&
+          (compressed ? bytes < DECODED_OVERSIZE && bytes <= maxBytes : bytes === size)) {
+        scanStatus.wsClientCalls++;
+        if (compressed) scanStatus.wsClientCompressed++;
+        scanStatus.wsClientBytes += bytes;
+        return {fields: model ? {type: 'response.create', model} : {type: 'response.create'}, bytes};
+      }
+    }
+  } catch (_) { /* Use the untouched payload below. */ }
+  nativeClient = null;
+  scanStatus.wsClientLoaded = false;
+  scanStatus.wsClientFaults++;
+  return null;
+}
 
 function sanitizeModel(value) {
   if (typeof value !== 'string') return null;
@@ -96,8 +310,23 @@ function createJsonFieldInspector(keys = ['model', 'stream']) {
   function feed(chunk) {
     if (done || !chunk || !chunk.length) return;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let nativeAt = canScan(buf) ? 0 : buf.length;
     for (let i = 0; i < buf.length; i++) {
       if (done) return;
+      if (i >= nativeAt && buf.length - i >= MIN_NATIVE_BYTES && (depth > 1 || (phase === 8 && inString))) {
+        const next = skipNative(buf, i, depth, inString, escape);
+        if (next) {
+          // Limit the number of native calls for many tiny top-level values.
+          nativeAt = i + MIN_NATIVE_BYTES;
+          depth = next.depth;
+          inString = next.inString;
+          escape = next.escape;
+          if (depth === 1 && !inString) phase = 7;
+          i = next.offset - 1;
+          continue;
+        }
+        nativeAt = buf.length;
+      }
       const byte = buf[i];
       if (inString) {
         if (escape) {
@@ -209,9 +438,52 @@ function createJsonFieldInspector(keys = ['model', 'stream']) {
   };
 }
 
+// Tags above 255 denote single events in the native observer ABI.
+const SINGLE_EVENTS = [
+  'response.created', 'response.in_progress', 'response.completed', 'response.done', 'response.incomplete',
+  'response.output_item.added', 'response.output_item.done', 'response.content_part.added',
+  'response.content_part.done', 'response.output_text.done', 'response.function_call_arguments.done',
+  'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done', 'response.reasoning_summary_text.done',
+];
+
+// For assembled server messages only. A recognized event returns its tag and
+// decoded size. Errors and unknown events still need the original JS preview.
+function inspectEvent(buf, size) {
+  try {
+    const result = nativeEvent(buf, 0, size, 0, true);
+    if (result === null) return null;
+    const bound = (size + DEFLATE_TAIL.length) * 1032;
+    if (result === DECODED_OVERSIZE && bound >= DECODED_OVERSIZE) {
+      scanStatus.wsEventOversize++;
+      return DECODED_OVERSIZE;
+    }
+    if (Buffer.isBuffer(result) && result.buffer !== buf.buffer && result.length > 0 &&
+        result.length < DECODED_OVERSIZE && result.length <= bound &&
+        !isSharedArrayBuffer(result.buffer) && !result.buffer.resizable && !result.buffer.detached) {
+      scanStatus.wsEventDecoded++;
+      return result;
+    }
+    if (Number.isSafeInteger(result) && result > 0) {
+      const tag = Math.floor(result / 2 ** 20);
+      const bytes = result & 0xfffff;
+      if ((tag === 1 || (tag >= 256 && tag < 256 + SINGLE_EVENTS.length)) &&
+          bytes >= 20 && bytes < DECODED_OVERSIZE && bytes <= bound) {
+        scanStatus.wsEvents++;
+        return result;
+      }
+    }
+  } catch (_) { /* Resume at the same compressed message. */ }
+  nativeEvent = null;
+  scanStatus.wsEventLoaded = false;
+  scanStatus.wsEventFaults++;
+  return null;
+}
+
 // Passive RFC 6455 frame observer. Extracts only metadata for text messages
 // without buffering full payloads or modifying the underlying byte stream.
-function createWsFrameParser({onMessage}) {
+// Only the responses observer supplies this internal handler. Public frame
+// callbacks still see each individual message, its fields and its preview.
+function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, deltas = null, client = false) {
   let state = 0; // 0: header2, 1: len16, 2: len64, 3: mask4, 4: payload
   let fin = false, rsv1 = false, opcode = 0, masked = false;
   let headerBytes = [], headerNeed = 2;
@@ -232,9 +504,12 @@ function createWsFrameParser({onMessage}) {
       msgCompressed = rsv1;
       msgBytes = 0;
       previewBuf = '';
-      compressedChunks = msgCompressed ? [] : null;
+      // The existing cap excludes this message even if more fragments follow.
+      compressedChunks = msgCompressed && payloadRemaining <= MAX_DEFLATE_BYTES ? [] : null;
       compressedBytes = 0;
-      inspector = msgCompressed ? null : createJsonFieldInspector(['type', 'model']);
+      // Lazily create a field inspector for ordinary client payloads if needed.
+      inspector = msgCompressed || (client && nativeClient && masked && fin && payloadRemaining > 0)
+        ? null : createJsonFieldInspector(fieldsToInspect);
     } else if (opcode === 0x2) {
       msgActive = true; msgText = false; msgCompressed = rsv1; msgBytes = 0; inspector = null; previewBuf = ''; compressedChunks = null; compressedBytes = 0;
     } else if (opcode >= 0x8) {
@@ -244,19 +519,44 @@ function createWsFrameParser({onMessage}) {
     else state = 4;
   }
 
-  function finishFrame() {
+  function finishFrame(request = null) {
     if (opcode < 0x8 && fin && msgActive) {
-      if (msgText && !msgCompressed && inspector) {
+      if (request) {
+        if (request !== DECODED_OVERSIZE) {
+          try { onMessage(request); } catch (_) {}
+        }
+      } else if (msgText && !msgCompressed && inspector) {
         const fields = inspector.result();
         try { onMessage({fields, bytes: msgBytes, preview: previewBuf}); } catch (_) {}
       } else if (msgText && msgCompressed && compressedChunks && compressedBytes > 0 && compressedBytes <= MAX_DEFLATE_BYTES) {
         try {
           // RFC 7692 messages end in a sync flush, not a final block, so
           // inflate must not demand end-of-stream or every message throws.
-          const raw = zlib.inflateRawSync(Buffer.concat([...compressedChunks, DEFLATE_TAIL]), {maxOutputLength: MAX_DEFLATE_BYTES * 2, finishFlush: zlib.constants.Z_SYNC_FLUSH});
-          const decInspector = createJsonFieldInspector(['type', 'model']);
-          decInspector.feed(raw);
-          onMessage({fields: decInspector.result(), bytes: raw.length, preview: raw.subarray(0, 512).toString('utf8')});
+          const server = deltas && nativeEvent && deltas.limit();
+          const joined = server && compressedChunks.length === 1 ? compressedChunks[0] :
+            Buffer.concat([...compressedChunks, DEFLATE_TAIL]);
+          const event = server ? inspectEvent(joined, compressedBytes) : null;
+          // A split payload is already copied and unmasked. Reuse that copy.
+          // Single-piece payloads may have tried native inspection already.
+          const hit = client && nativeClient && compressedChunks.length > 1 &&
+            inspectClient(joined, 0, compressedBytes, null, true);
+          if (hit) {
+            if (hit !== DECODED_OVERSIZE) onMessage(hit);
+          } else if (typeof event === 'number') {
+            if (event !== DECODED_OVERSIZE) {
+              const tag = Math.floor(event / 2 ** 20);
+              const bytes = event & 0xfffff;
+              if (tag === 1) deltas.accept(bytes);
+              else onMessage({fields: {type: SINGLE_EVENTS[tag - 256]}, bytes});
+            }
+          } else {
+            const raw = event || zlib.inflateRawSync(joined.length === compressedBytes ?
+              Buffer.concat([joined, DEFLATE_TAIL]) : joined,
+              {maxOutputLength: MAX_DEFLATE_BYTES * 2, finishFlush: zlib.constants.Z_SYNC_FLUSH});
+            const decInspector = createJsonFieldInspector(fieldsToInspect);
+            decInspector.feed(raw);
+            onMessage({fields: decInspector.result(), bytes: raw.length, preview: raw.subarray(0, 512).toString('utf8')});
+          }
         } catch (_) { /* Context-takeover or malformed compressed frame: skip safely. */ }
       }
       msgActive = false; msgText = false; msgCompressed = false; msgBytes = 0; inspector = null; previewBuf = ''; compressedChunks = null; compressedBytes = 0;
@@ -270,6 +570,47 @@ function createWsFrameParser({onMessage}) {
     let offset = 0;
     while (offset < buf.length && !broken) {
       if (state === 0) {
+        // Group only consecutive deltas. Report other known events individually.
+        // Do not wait to fill a batch. No byte of a partial frame is consumed.
+        if (deltas && nativeBatch && !msgActive && headerBytes.length === 0 &&
+            offset + 2 <= buf.length && (buf[offset] === 0x81 || buf[offset] === 0xc1) &&
+            buf[offset + 1] < 127 && buf.length <= 0xffffffff && !isSharedArrayBuffer(buf.buffer) &&
+            !buf.buffer.resizable && !buf.buffer.detached) {
+          const limit = deltas.limit();
+          if (limit) {
+            let packed;
+            try { packed = nativeBatch(buf, offset, buf.length, limit, nativeEvent ? 2 : 1); } catch (_) {}
+            if (packed !== 0) {
+              if (Number.isSafeInteger(packed) && packed > 0) {
+                const tag = Math.floor(packed / 2 ** 36);
+                const single = tag >= 256;
+                const count = single ? 1 : tag;
+                const consumed = packed & 65535;
+                const bytes = Math.floor(packed / 65536) & 0xfffff;
+                if (tag < (nativeEvent ? 256 + SINGLE_EVENTS.length : 261) && count > 0 && count <= limit &&
+                    consumed >= 3 * count && consumed <= Math.min(buf.length - offset, 4100 * count) &&
+                    bytes >= count && bytes <= count * 4096) {
+                  if (single) {
+                    scanStatus.wsSingles++;
+                    if (tag > 260) scanStatus.wsControls++;
+                    try { onMessage({fields: {type: SINGLE_EVENTS[tag - 256]}, bytes}); } catch (_) {}
+                  } else {
+                    scanStatus.wsBatches++;
+                    scanStatus.wsDeltas += count;
+                    if (buf[offset] === 0xc1) scanStatus.wsCompressed += count;
+                    deltas.accept(bytes);
+                  }
+                  offset += consumed;
+                  continue;
+                }
+              }
+              // An unavailable optimization never changes the underlying pipe.
+              nativeBatch = null;
+              scanStatus.wsLoaded = false;
+              scanStatus.wsFaults++;
+            }
+          }
+        }
         headerBytes.push(buf[offset++]);
         if (headerBytes.length < 2) continue;
         const b0 = headerBytes[0], b1 = headerBytes[1];
@@ -313,13 +654,31 @@ function createWsFrameParser({onMessage}) {
       } else if (state === 4) {
         const take = Math.min(payloadRemaining, buf.length - offset);
         if (opcode < 0x8 && msgActive && msgText) {
+          // A complete masked payload can be inspected in one call. Never
+          // wait for another chunk, advance over a partial frame, or mutate it.
+          if (client && nativeClient && masked && fin && opcode === 1 && msgBytes === 0 &&
+              take === payloadRemaining && take <= MAX_DEFLATE_BYTES) {
+            const request = inspectClient(buf, offset, take, maskKey, msgCompressed);
+            if (request) {
+              offset += take;
+              payloadRemaining = 0;
+              finishFrame(request);
+              continue;
+            }
+          }
+          // For a split plain request, read only a complete metadata prefix.
+          // Still wait for the last byte before committing the turn.
+          if (client && nativeClient && masked && !msgCompressed && fin && opcode === 1 &&
+              msgBytes === 0 && take >= 512 && take < payloadRemaining) {
+            const prefix = inspectClient(buf, offset, 512, maskKey, false);
+            if (prefix) inspector = {done: true, result: () => prefix.fields};
+          }
           msgBytes += take;
           if (msgCompressed) {
             if (compressedChunks && compressedBytes + take <= MAX_DEFLATE_BYTES) {
               let slice;
               if (masked) {
-                slice = Buffer.allocUnsafe(take);
-                for (let i = 0; i < take; i++) slice[i] = buf[offset + i] ^ maskKey[(maskOffset + i) & 3];
+                slice = unmaskSlice(buf, offset, take, maskKey, maskOffset);
               } else {
                 slice = Buffer.from(buf.subarray(offset, offset + take));
               }
@@ -329,20 +688,24 @@ function createWsFrameParser({onMessage}) {
               compressedChunks = null;
             }
           } else {
-            const needInspect = inspector && !inspector.done;
-            const needPreview = previewBuf.length < 512;
+            if (!inspector) inspector = createJsonFieldInspector(fieldsToInspect);
+            const needInspect = !inspector.done;
+            const needPreview = !client && previewBuf.length < 512;
             if (needInspect || needPreview) {
-              let slice;
-              if (masked) {
-                slice = Buffer.allocUnsafe(take);
-                for (let i = 0; i < take; i++) slice[i] = buf[offset + i] ^ maskKey[(maskOffset + i) & 3];
-              } else {
-                slice = buf.subarray(offset, offset + take);
-              }
+              // Usually the client model and type are in the first few bytes.
+              // Unmask just the preview first, never the entire frame by default.
+              const prefix = masked ? Math.min(take, 512) : take;
+              const slice = masked ? unmaskSlice(buf, offset, prefix, maskKey, maskOffset) :
+                buf.subarray(offset, offset + take);
               if (needInspect) inspector.feed(slice);
               if (needPreview) {
                 const room = 512 - previewBuf.length;
                 previewBuf += slice.subarray(0, room).toString('utf8');
+              }
+              for (let used = prefix; used < take && inspector && !inspector.done;) {
+                const size = Math.min(65536, take - used);
+                inspector.feed(unmaskSlice(buf, offset + used, size, maskKey, (maskOffset + used) & 3));
+                used += size;
               }
             }
           }
@@ -378,10 +741,14 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
       activeTurn = {provider, model, requestBytes: bytes, responseBytes: 0, sawFirstToken: false};
       try { onTurnStart?.(activeTurn); } catch (_) {}
     },
-  });
+  }, null, true);
 
   const serverParser = createWsFrameParser({
+    // The client supplies the model. Keep counting bytes and capturing the
+    // error preview, but stop parsing server JSON as soon as the type is known.
+    fieldsToInspect: ['type'],
     onMessage({fields, bytes, preview}) {
+      scanStatus.wsOther++;
       if (!activeTurn) return;
       activeTurn.responseBytes += bytes;
       const type = fields.type;
@@ -406,6 +773,17 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
         try { onTurnEnd?.({...finished, statusCode, rateLimited: rateLimited || statusCode === 429, aborted: false, errorReason}); } catch (_) {}
       }
     },
+  }, {
+    // The first event must notify JS with exactly its own byte count. Further
+    // ordinary deltas only increase the byte total until a boundary or error.
+    limit() { return !activeTurn ? 0 : activeTurn.sawFirstToken ? 255 : 1; },
+    accept(bytes) {
+      activeTurn.responseBytes += bytes;
+      if (!activeTurn.sawFirstToken) {
+        activeTurn.sawFirstToken = true;
+        try { onTurnFirstToken?.(activeTurn); } catch (_) {}
+      }
+    },
   });
 
   function close() {
@@ -423,6 +801,7 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
 }
 
 module.exports = {
+  inspectorStatus,
   createJsonFieldInspector,
   createWsFrameParser,
   createWsResponsesInspector,

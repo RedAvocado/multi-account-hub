@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 
 BASE = Path.home() / ".local/share/cliproxy-hub"
@@ -28,11 +29,16 @@ ANTIGRAVITY_MANIFEST_URL = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json"
 )
 ANTIGRAVITY_DOWNLOAD_PREFIX = "https://storage.googleapis.com/antigravity-public/"
-NPM = Path("/opt/homebrew/bin/npm")
+LINUX = platform.system() == "Linux"
+# A Linux hub uses the Node.js installed beside it.
+LINUX_NODE = Path.home() / ".local/hub-tools/node/bin"
+NPM = LINUX_NODE / "npm" if LINUX else Path("/opt/homebrew/bin/npm")
 LOG = BASE / "cli-update.log"
 os.umask(0o077)
 ENV = os.environ.copy()
 ENV.update({"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "NO_COLOR": "1"})
+if LINUX:
+    ENV["PATH"] = f"{LINUX_NODE}:{ENV['PATH']}"
 
 
 def log(message):
@@ -62,16 +68,27 @@ def check_app_server(path):
                           "capabilities": {"experimentalApi": True}}}
     with tempfile.TemporaryDirectory(prefix="hub-cli-check-") as home:
         env = {**ENV, "CODEX_HOME": home}
-        result = subprocess.run([str(path), "app-server"], input=json.dumps(request) + "\n",
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=20, check=True)
-        for line in result.stdout.splitlines():
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if message.get("id") == 1 and "result" in message and "error" not in message:
-                return
+        process = subprocess.Popen([str(path), "app-server"], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        # Keep stdin open until it answers: on Linux it exits as soon as stdin closes.
+        timer = threading.Timer(20, process.kill)
+        timer.start()
+        try:
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("id") == 1 and "result" in message and "error" not in message:
+                    return
+        finally:
+            timer.cancel()
+            process.kill()
+            process.wait()
+            process.stdin.close()
+            process.stdout.close()
     raise RuntimeError("Codex app-server initialization failed")
 
 
@@ -118,8 +135,9 @@ def update_codex():
 def link_codex_command():
     # Make the terminal `codex` follow the hub release. ~/.local/bin precedes
     # /opt/homebrew/bin on PATH, whose root-owned npm copy cannot self-update.
+    # On a Linux server the machine manages its own codex command.
     target = CURRENT / "node_modules/.bin/codex"
-    if not target.is_file():
+    if LINUX or not target.is_file():
         return
     link = CLAUDE.parent / "codex"
     if link.is_symlink() and os.readlink(link) == str(target):

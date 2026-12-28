@@ -10,6 +10,7 @@
 // forwards members' requests under a worker key. Any other caller (setup,
 // workers' own SDKs) gets the proxy's list unchanged.
 const http = require('http');
+const {Worker, parentPort, workerData} = require('node:worker_threads');
 
 // Codex discards a list over 1 MiB (1,048,576 bytes) without telling the user
 // and falls back to the models it shipped with. Each GPT model takes about
@@ -127,7 +128,108 @@ function buildModelList(kind, body) {
   } catch (_) { return null; }
 }
 
+// Only the already-authorized catalog body crosses the thread boundary. No
+// headers, shared cache or other requests' results. Keep the source until the
+// reply so the original synchronous path can recover a failed transform.
+const TASK = 'hub-codex-catalog-v1';
+if (parentPort && workerData === TASK) {
+  parentPort.on('message', ({id, bytes}) => {
+    const list = buildModelList('codex', Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    if (list === null) return parentPort.postMessage({id, result: null});
+    // A dedicated backing array avoids transferring a pooled Buffer.
+    const result = Buffer.allocUnsafeSlow(Buffer.byteLength(list));
+    result.write(list);
+    parentPort.postMessage({id, result}, [result.buffer]);
+  });
+}
+
+const queue = [];
+const stats = {completed: 0, cancelled: 0, overflow: 0, faults: 0, fallbacks: 0};
+let worker = null, disabled = process.env.HUB_BACKGROUND_CATALOG === '0', sequence = 0, held = 0;
+function catalogStatus() {
+  return {...stats, enabled: !disabled, running: !!worker, pending: queue.length};
+}
+
+function fallback(job) {
+  if (!job.send) return;
+  stats.fallbacks++;
+  job.send(buildModelList('codex', job.bytes));
+}
+function disableWorker() {
+  if (disabled) return;
+  disabled = true;
+  stats.faults++;
+  if (worker) worker.terminate().catch(() => {});
+  worker = null;
+  // Yield between failed jobs instead of retrying an entire burst at once.
+  const retry = () => {
+    const job = queue.shift();
+    if (!job) return;
+    clearTimeout(job.timer);
+    held -= job.bytes.length;
+    if (queue.length) setImmediate(retry);
+    fallback(job);
+  };
+  retry();
+}
+function startJob() {
+  if (!queue.length || disabled) return;
+  const {id, bytes} = queue[0];
+  try {
+    if (!worker) {
+      worker = new Worker(__filename, {workerData: TASK, env: {}, execArgv: [],
+        resourceLimits: {maxOldGenerationSizeMb: 256}});
+      worker.on('error', disableWorker);
+      worker.on('exit', disableWorker);
+      worker.on('messageerror', disableWorker);
+      worker.on('message', finishJob);
+      worker.unref();
+    }
+    // The only job the worker has seen is queue[0]. Keep later jobs here
+    // until their turn so a disconnected client can leave the queue.
+    worker.postMessage({id, bytes});
+  } catch (_) { disableWorker(); }
+}
+function finishJob(message) {
+  if (disabled) return;
+  const job = queue[0], result = message?.result;
+  if (!job || message?.id !== job.id || !(result === null ||
+      (result instanceof Uint8Array && result.byteLength && result.byteLength <= MAX_SOURCE_BYTES))) {
+    return disableWorker();
+  }
+  queue.shift();
+  clearTimeout(job.timer);
+  held -= job.bytes.length;
+  stats.completed++;
+  startJob();
+  job.send?.(result === null ? null : Buffer.from(result.buffer, result.byteOffset, result.byteLength));
+}
+function offload(bytes, send) {
+  if (disabled || bytes.length < 256 * 1024 || bytes.length !== bytes.buffer.byteLength) return false;
+  if (queue.length >= 8 || held + bytes.length > 24 * 1024 * 1024) {
+    stats.overflow++;
+    return false;
+  }
+  const job = {id: ++sequence, bytes, send, timer: setTimeout(disableWorker, 2000)};
+  job.timer.unref();
+  held += bytes.length;
+  queue.push(job);
+  if (queue.length === 1) startJob();
+  return () => {
+    const index = queue.indexOf(job);
+    if (index < 0 || !job.send) return;
+    stats.cancelled++;
+    job.send = null;
+    if (index > 0) {
+      queue.splice(index, 1);
+      clearTimeout(job.timer);
+      held -= bytes.length;
+    }
+  };
+}
+
 function forwardModelList(kind, res, options) {
+  let cancel;
   const headers = {...options.headers};
   // A plain, complete reply is needed to read it.
   for (const name of ['accept-encoding', 'if-none-match', 'if-modified-since', 'range']) delete headers[name];
@@ -149,19 +251,24 @@ function forwardModelList(kind, res, options) {
     reply.on('end', () => {
       if (res.destroyed || res.headersSent) return;
       const original = Buffer.concat(chunks);
-      const list = reply.statusCode === 200 ? buildModelList(kind, original) : null;
-      const body = list === null ? original : Buffer.from(list);
-      const replyHeaders = {...reply.headers};
-      for (const name of ['transfer-encoding', 'connection', 'keep-alive']) delete replyHeaders[name];
-      if (list !== null) delete replyHeaders.etag;
-      replyHeaders['content-length'] = String(body.length);
-      res.writeHead(reply.statusCode || 502, replyHeaders);
-      res.end(body);
+      chunks.length = 0;
+      const send = list => {
+        if (res.destroyed || res.headersSent || res.writableEnded) return;
+        const body = list === null ? original : Buffer.isBuffer(list) ? list : Buffer.from(list);
+        const replyHeaders = {...reply.headers};
+        for (const name of ['transfer-encoding', 'connection', 'keep-alive']) delete replyHeaders[name];
+        if (list !== null) delete replyHeaders.etag;
+        replyHeaders['content-length'] = String(body.length);
+        res.writeHead(reply.statusCode || 502, replyHeaders);
+        res.end(body);
+      };
+      if (kind === 'codex' && reply.statusCode === 200) cancel = offload(original, send);
+      if (!cancel) send(reply.statusCode === 200 ? buildModelList(kind, original) : null);
     });
   });
   upstream.on('error', fail);
-  res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
+  res.on('close', () => { if (cancel) cancel(); if (!res.writableEnded) upstream.destroy(); });
   upstream.end();
 }
 
-module.exports = {modelListKind, buildModelList, forwardModelList, CODEX_MAX_BYTES};
+module.exports = {modelListKind, buildModelList, forwardModelList, CODEX_MAX_BYTES, catalogStatus};

@@ -91,6 +91,45 @@ class WatchdogTest(unittest.TestCase):
         run(1800000420)
         self.assertEqual(len(sent), 1)
 
+    def test_systemd_status_and_actions(self):
+        show = lambda text: lambda command, **kwargs: mock.Mock(returncode=0, stdout=text)
+        base = "MainPID=42\nNRestarts=1\nExecMainStatus=0\n"
+        with mock.patch.object(watchdog, "LINUX", True):
+            for load, active, expected in (("loaded", "active", "running"), ("loaded", "failed", "stopped"),
+                                           ("loaded", "activating", "unknown"), ("not-found", "inactive", "missing")):
+                text = f"LoadState={load}\nActiveState={active}\n" + base
+                self.assertEqual(watchdog.service_status("gateway", show(text)), expected)
+            commands = []
+            runner = lambda command, **kwargs: (commands.append(command) or mock.Mock(returncode=0))
+            home = self.directory / "home"
+            (home / ".local/share/hub-ha").mkdir(parents=True)
+            with mock.patch.object(watchdog.Path, "home", return_value=home):
+                self.assertFalse(watchdog.start_service("gateway", "running", runner))
+                self.assertTrue(watchdog.start_service("gateway", "stopped", runner))
+                self.assertEqual(commands[-1][-1], "hub@gateway.service")
+                self.assertTrue(watchdog.start_service("tunnel", "stopped", runner))
+                (home / ".local/share/hub-ha/parked").touch()
+                self.assertFalse(watchdog.start_service("tunnel", "stopped", runner))
+            self.assertEqual(len(commands), 2)
+
+    def test_frozen_services_are_restarted_once_and_only_without_an_answer(self):
+        commands = []
+        runner = lambda command, **kwargs: (commands.append(command[-1]) or mock.Mock(returncode=0))
+        running = {"proxy": "running", "gateway": "running", "portal": "running"}
+        state = {"checks": {"gateway-api": {"failingSince": 1000}, "portal-local": {"failingSince": 1000}}}
+        probes = {"gateway-api": {"ok": False, "error": "timeout"}, "portal-local": {"ok": False, "error": "timeout"}}
+        with mock.patch.object(watchdog, "LINUX", True), mock.patch.object(watchdog, "LAST_PROBES", probes):
+            self.assertEqual(watchdog.restart_frozen(state, running, 1100, runner), [])
+            self.assertEqual(watchdog.restart_frozen(state, {**running, "gateway": "stopped", "portal": "stopped"}, 1200, runner), [])
+            self.assertEqual(watchdog.restart_frozen(state, running, 1200, runner), ["gateway"])
+            probes["portal-local"] = {"ok": False, "error": "status", "status": 500}
+            self.assertEqual(watchdog.restart_frozen(state, running, 1260, runner), [])
+            self.assertEqual(watchdog.restart_frozen(state, running, 1900, runner), ["gateway"])
+        with mock.patch.object(watchdog, "LINUX", False):
+            self.assertEqual(watchdog.restart_frozen(state, running, 9000, runner), [])
+        self.assertEqual(commands, ["hub@gateway.service"] * 2)
+
+    @mock.patch.object(watchdog, "LINUX", False)
     def test_launchd_actions_never_restart_a_running_or_unknown_service(self):
         commands = []
         runner = lambda command, **kwargs: (commands.append(command) or mock.Mock(returncode=0))
@@ -209,6 +248,65 @@ class WatchdogTest(unittest.TestCase):
         with mock.patch.object(watchdog, "http_check") as request:
             self.assertFalse(watchdog.proxy_models_check(self.directory))
             request.assert_not_called()
+
+    def test_failed_probes_say_why_and_are_recorded_for_diagnosis(self):
+        refused = watchdog.http_check("127.0.0.1", 9, "/", 200)
+        self.assertFalse(refused)
+        self.assertEqual(refused.error, "refused")
+        self.assertIsNotNone(refused.ms)
+
+        sent = []
+        deliver = lambda directory, content: (sent.append(content) or {"status": 204, "reset": 0})
+
+        def collect(directory, auth_dir):
+            watchdog.LAST_PROBES.clear()
+            watchdog.LAST_PROBES["public-api"] = {"ok": False, "ms": 8001, "error": "timeout"}
+            watchdog.LAST_PROBES["gateway-api"] = {"ok": True, "ms": 3, "status": 401}
+            return {"public-api": False, "gateway-api": True}, {}
+
+        diagnose = lambda directory, checks: {"tunnel": {"ready": False, "connections": 0}}
+        run = lambda at: watchdog.run_once(self.directory, self.directory, at, collect, lambda *_: False, deliver, diagnose)
+        run(1800000000)
+        run(1800000060)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("hub API (no answer within 8s)", sent[0])
+
+        recorded = (self.directory / "diagnostics" / "watchdog-2027-01-15.jsonl").read_text().splitlines()
+        self.assertEqual(len(recorded), 2)
+        line = json.loads(recorded[-1])
+        self.assertEqual(line["checks"]["public-api"], {"ok": False, "ms": 8001, "error": "timeout"})
+        self.assertEqual(line["tunnel"], {"ready": False, "connections": 0})
+        self.assertEqual(os.stat(self.directory / "diagnostics").st_mode & 0o077, 0)
+
+        healthy = lambda directory, auth_dir: ({"public-api": True, "gateway-api": True}, {})
+        recover = lambda at: watchdog.run_once(self.directory, self.directory, at, healthy, lambda *_: False, deliver)
+        recover(1800000300)
+        state = recover(1800000360)
+        self.assertFalse(state["incidentOpen"])
+        self.assertIn("lasted about 6 minutes", sent[1])
+        self.assertNotIn("reason", state["checks"]["public-api"])
+
+    def test_old_diagnostics_are_pruned(self):
+        folder = self.directory / "diagnostics"
+        folder.mkdir()
+        (folder / "watchdog-2026-01-01.jsonl").write_text("{}\n")
+        (folder / "gateway-2026-01-01.jsonl").write_text("{}\n")
+        watchdog.write_diagnostics(self.directory, 1800000000, {"public-api": True}, {})
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         ["gateway-2026-01-01.jsonl", "watchdog-2027-01-15.jsonl"])
+
+    def test_launchd_details_capture_restarts_and_exit_reasons(self):
+        text = "\tstate = running\n\truns = 5\n\tpid = 84293\n\tlast exit reason = OS_REASON_CODESIGNING\n"
+        details = watchdog.launchd_details(text)
+        self.assertEqual(details, {"pid": 84293, "runs": 5, "lastExit": "OS_REASON_CODESIGNING"})
+        state = {"pids": {"proxy": 53949}}
+        watchdog.SERVICE_DETAILS.clear()
+        watchdog.SERVICE_DETAILS["proxy"] = details
+        with mock.patch.object(watchdog, "log") as log:
+            watchdog.note_restarts(state, {"proxy": "running"})
+        self.assertIn("pid 53949 -> 84293; lastExit OS_REASON_CODESIGNING", log.call_args[0][0])
+        self.assertEqual(state["pids"]["proxy"], 84293)
+        watchdog.SERVICE_DETAILS.clear()
 
     def test_lock_prevents_overlapping_cron_runs(self):
         script = self.directory / "watchdog.py"

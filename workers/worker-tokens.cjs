@@ -5,7 +5,7 @@
 // Prompts, completions, headers, and credentials are NEVER stored.
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
+const {saveCounts} = require('../portal/ledger-publisher.cjs');
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -13,6 +13,7 @@ const KEEP_GLOBAL = 30 * DAY + HOUR;
 const KEEP_BREAKDOWN = 7 * DAY + HOUR;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TAIL_BYTES = 32 * 1024;
+const MESSAGE_START = Buffer.from('"message_start"');
 const MAX_WORKERS = 500;
 const MAX_MODELS = 200;
 
@@ -117,7 +118,13 @@ function parseUsageFromTail(text) {
 function createResponseUsageInspector(headers = {}) {
   const enc = String(headers?.['content-encoding'] || '').trim().toLowerCase();
   const skip = enc !== '' && enc !== 'identity';
-  let tail = Buffer.alloc(0);
+  // Before the first wrap the bytes are contiguous. Grow only as needed,
+  // then overwrite the oldest bytes in place. Decode the two spans together
+  // so a UTF-8 code point split across the wrap is handled exactly once.
+  let tail = null, used = 0, cursor = 0;
+  // A chunk covering the entire window has always been retained as a view.
+  // Preserve that behaviour until the next non-empty feed or result().
+  let view = null;
   // Keep Anthropic message_start input_tokens in case message_delta only reports output_tokens.
   let seenAnthropicInput = 0;
   let seenAnthropicCached = 0;
@@ -125,27 +132,55 @@ function createResponseUsageInspector(headers = {}) {
   function feed(chunk) {
     if (skip || !chunk || !chunk.length) return;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (seenAnthropicInput === 0 && buf.length <= 65536) {
+    if (seenAnthropicInput === 0 && buf.length <= 65536 && buf.includes(MESSAGE_START)) {
       const s = buf.toString('utf8');
-      if (s.includes('"message_start"') && s.includes('"input_tokens"')) {
+      if (s.includes('"input_tokens"')) {
         seenAnthropicInput = readNumField(s, 'input_tokens');
         seenAnthropicCached = readNumField(s, 'cache_read_input_tokens');
       }
     }
     if (buf.length >= MAX_TAIL_BYTES) {
-      tail = buf.subarray(buf.length - MAX_TAIL_BYTES);
-    } else if (tail.length + buf.length <= MAX_TAIL_BYTES) {
-      tail = Buffer.concat([tail, buf]);
-    } else {
-      const keep = MAX_TAIL_BYTES - buf.length;
-      tail = Buffer.concat([tail.subarray(tail.length - keep), buf]);
+      tail = null;
+      used = cursor = 0;
+      view = buf.subarray(buf.length - MAX_TAIL_BYTES);
+      return;
     }
+    if (view) {
+      // Switch to owned storage once. The caller can no longer mutate
+      // earlier bytes after this feed returns.
+      const start = Math.max(0, view.length + buf.length - MAX_TAIL_BYTES);
+      tail = Buffer.concat([start ? view.subarray(start) : view, buf]);
+      used = tail.length;
+      cursor = used % MAX_TAIL_BYTES;
+      view = null;
+      return;
+    }
+    const needed = Math.min(MAX_TAIL_BYTES, used + buf.length);
+    if (!tail || tail.length < needed) {
+      const capacity = Math.min(MAX_TAIL_BYTES, Math.max(needed, tail ? tail.length * 2 : 512));
+      const next = Buffer.allocUnsafe(capacity);
+      if (used) tail.copy(next, 0, 0, used);
+      tail = next;
+    }
+    if (cursor + buf.length <= MAX_TAIL_BYTES) {
+      tail.set(buf, cursor);
+    } else {
+      const first = MAX_TAIL_BYTES - cursor;
+      buf.copy(tail, cursor, 0, first);
+      buf.copy(tail, 0, first);
+    }
+    cursor = (cursor + buf.length) % MAX_TAIL_BYTES;
+    used = needed;
   }
 
   function result() {
-    if (skip || tail.length === 0) return null;
-    const text = tail.toString('utf8');
-    tail = Buffer.alloc(0);
+    if (skip || !(view ? view.length : used)) return null;
+    const bytes = view || (used === MAX_TAIL_BYTES && cursor
+      ? Buffer.concat([tail.subarray(cursor), tail.subarray(0, cursor)], MAX_TAIL_BYTES)
+      : tail.subarray(0, used));
+    const text = bytes.toString('utf8');
+    tail = view = null;
+    used = cursor = 0;
     const parsed = parseUsageFromTail(text);
     if (!parsed && seenAnthropicInput === 0) return null;
     const usage = parsed || {inputTokens: 0, outputTokens: 0, thoughtTokens: 0, cachedTokens: 0, totalTokens: 0};
@@ -172,37 +207,44 @@ function createTokenTracker({directory, file = path.join(directory, 'worker-toke
   }
 
   function parseMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid token buckets');
     const out = new Map();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
     for (const [stamp, counts] of Object.entries(raw)) {
       const at = Number(stamp);
-      if (!Number.isSafeInteger(at) || at <= 0 || !Array.isArray(counts) || counts.length !== FIELDS.length) continue;
-      out.set(at, counts.map((v, i) => clampInt(v, LIMITS[i])));
+      if (!Number.isSafeInteger(at) || at <= 0 || String(at) !== stamp ||
+          !Array.isArray(counts) || counts.length !== FIELDS.length ||
+          counts.some((n, i) => !Number.isSafeInteger(n) || n < 0 || n > LIMITS[i])) {
+        throw new Error('Invalid token counts');
+      }
+      out.set(at, counts);
     }
     return out;
   }
 
-  function readDisk() {
+  function decode(raw) {
     const state = emptyState();
-    try {
-      if (fs.statSync(file).size > MAX_FILE_BYTES) return state;
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (raw?.version !== 1) return state;
-      state.hourly = parseMap(raw.hourly);
-      if (raw.byWorker && typeof raw.byWorker === 'object' && !Array.isArray(raw.byWorker)) {
-        for (const [id, buckets] of Object.entries(raw.byWorker)) {
-          if (!safeKey(id) || state.byWorker.size >= MAX_WORKERS) continue;
-          state.byWorker.set(id, parseMap(buckets));
-        }
+    if (raw === undefined) return state;
+    if (raw?.version !== 1) throw new Error('Invalid token ledger');
+    state.hourly = parseMap(raw.hourly);
+    for (const [name, max] of [['byWorker', MAX_WORKERS], ['byModel', MAX_MODELS]]) {
+      const series = raw[name];
+      if (!series || typeof series !== 'object' || Array.isArray(series)) throw new Error('Invalid token series');
+      for (const [id, buckets] of Object.entries(series)) {
+        if (!safeKey(id) || state[name].size >= max) throw new Error('Invalid token key');
+        state[name].set(id, parseMap(buckets));
       }
-      if (raw.byModel && typeof raw.byModel === 'object' && !Array.isArray(raw.byModel)) {
-        for (const [model, buckets] of Object.entries(raw.byModel)) {
-          if (!safeKey(model) || state.byModel.size >= MAX_MODELS) continue;
-          state.byModel.set(model, parseMap(buckets));
-        }
+    }
+    return state;
+  }
+
+  function readDisk() {
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isFile() && !(st.mode & 0o077) && st.size <= MAX_FILE_BYTES) {
+        return decode(JSON.parse(fs.readFileSync(file, 'utf8')));
       }
     } catch (_) {}
-    return state;
+    return emptyState();
   }
 
   function pruneState(state, current) {
@@ -227,11 +269,13 @@ function createTokenTracker({directory, file = path.join(directory, 'worker-toke
   }
 
   function flush() {
-    try {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (!hasUnsaved()) return;
-      const current = now();
-      const merged = readDisk();
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!hasUnsaved()) return;
+    const current = now();
+    flushedAt = current;
+    pruneState(unsaved, current);
+    const next = saveCounts(file, MAX_FILE_BYTES, source => {
+      const merged = decode(source);
       mergeBucketMap(merged.hourly, unsaved.hourly);
       for (const [id, map] of unsaved.byWorker) {
         if (!merged.byWorker.has(id) && merged.byWorker.size >= MAX_WORKERS) continue;
@@ -246,7 +290,6 @@ function createTokenTracker({directory, file = path.join(directory, 'worker-toke
         mergeBucketMap(dest, map);
       }
       pruneState(merged, current);
-      fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
       const payload = {
         version: 1,
         updatedAt: new Date(current).toISOString(),
@@ -254,14 +297,15 @@ function createTokenTracker({directory, file = path.join(directory, 'worker-toke
         byWorker: Object.fromEntries([...merged.byWorker.entries()].map(([k, v]) => [k, serializeMap(v)])),
         byModel: Object.fromEntries([...merged.byModel.entries()].map(([k, v]) => [k, serializeMap(v)])),
       };
-      const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-      fs.writeFileSync(tmp, JSON.stringify(payload) + '\n', {mode: 0o600});
-      fs.renameSync(tmp, file);
-      saved = merged;
-      unsaved = emptyState();
-      loadedAt = current;
-      flushedAt = current;
-    } catch (_) {}
+      return {raw: JSON.stringify(payload) + '\n', merged};
+    }, 'tokens');
+    if (!next) {
+      if (flushMs > 0) { timer = setTimeout(flush, Math.max(1000, flushMs)); timer.unref(); }
+      return;
+    }
+    saved = next;
+    unsaved = emptyState();
+    loadedAt = current;
   }
 
   function scheduleFlush(current) {

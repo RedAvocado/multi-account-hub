@@ -27,3 +27,28 @@ for (const [where, sort] of [['website', (accounts, at) => context.byNextReset(a
 test('time until a reset reads as minutes, hours or days', () => {
   assert.deepEqual([0.5, 5.25, 9, 51, 96].map(count => context.timeUntil(hours(count), now)), ['30m', '5h 15m', '9h', '2d 3h', '4d']);
 });
+
+test('connected accounts sort cleanly by provider, next reset, or lowest quota', () => {
+  const accounts = [
+    {id: 'hub-claude-b.json', usageId: 'u-claude-b', provider: 'claude', email: 'account1@example.test', displayName: '', needsAttention: false},
+    {id: 'claude-a.json', usageId: 'u-claude-a', provider: 'claude', email: 'account0@example.test', displayName: '', needsAttention: true},
+    {id: 'codex-1.json', usageId: 'u-codex-1', provider: 'codex', email: 'account2@example.test', displayName: '', needsAttention: false},
+    {id: 'hub-anti-1.json', usageId: 'u-anti-1', provider: 'antigravity', email: 'account3@example.test', displayName: '', needsAttention: false},
+    {id: 'hub-anti-2.json', usageId: 'u-anti-2', provider: 'antigravity', email: 'account4@example.test', displayName: '', needsAttention: false},
+  ];
+  const usageById = new Map([
+    ['u-claude-b', {id: 'u-claude-b', windows: [{label: '1w', remaining: 80, resetsAt: hours(12)}]}],
+    ['u-claude-a', {id: 'u-claude-a', windows: [{label: '1w', remaining: 50, resetsAt: hours(48)}]}],
+    ['u-codex-1', {id: 'u-codex-1', windows: [{label: '1w', remaining: 15, resetsAt: hours(72)}]}],
+    ['u-anti-1', {id: 'u-anti-1', windows: [{label: '5h', remaining: 100, resetsAt: hours(4)}, {label: '1w', remaining: 49.4, resetsAt: hours(36)}]}],
+    ['u-anti-2', {id: 'u-anti-2', windows: [{label: '5h', remaining: 90, resetsAt: hours(3)}, {label: '1w', remaining: 24.7, resetsAt: hours(2)}]}],
+  ]);
+  const ids = mode => Array.from(context.sortConnectedAccounts(accounts, usageById, mode, now), item => item.id);
+  // Default / Next reset: needsAttention first, then soonest 1w reset across providers
+  assert.deepEqual(ids(), ['claude-a.json', 'hub-anti-2.json', 'hub-claude-b.json', 'hub-anti-1.json', 'codex-1.json']);
+  assert.deepEqual(ids('reset'), ['claude-a.json', 'hub-anti-2.json', 'hub-claude-b.json', 'hub-anti-1.json', 'codex-1.json']);
+  // By provider: providers ordered by soonest 1w reset (antigravity 2h, claude 12h, codex 72h), attention first inside provider
+  assert.deepEqual(ids('provider'), ['hub-anti-2.json', 'hub-anti-1.json', 'claude-a.json', 'hub-claude-b.json', 'codex-1.json']);
+  // Lowest quota: needsAttention first, then lowest 1w remaining
+  assert.deepEqual(ids('quota'), ['claude-a.json', 'codex-1.json', 'hub-anti-2.json', 'hub-anti-1.json', 'hub-claude-b.json']);
+});

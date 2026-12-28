@@ -61,6 +61,10 @@ def main():
     output = work / 'artifacts'
     output.mkdir()
     run(['go', 'test', './sdk/cliproxy/auth', '-run', '^TestHubGuard'], cwd=sources['proxy'], env=env)
+    # Exercise compression and plain retries using a local in-memory transport.
+    executor = sources['proxy'] / 'internal/runtime/executor'
+    shutil.copyfile(ROOT / 'tests/hub_wire_test.go', executor / 'hub_wire_test.go')
+    run(['go', 'test', './internal/runtime/executor', '-run', '^TestHubWireTransport$'], cwd=sources['proxy'], env=env)
     run(['go', 'test', './...'], cwd=sources['router'], env=env)
     run(['go', 'build', '-buildvcs=false', '-o', output / 'cliproxyapi-guarded', './cmd/server'], cwd=sources['proxy'], env=env)
     run(['go', 'build', '-buildvcs=false', '-o', output / 'cliproxyapi-auth-helper', './cmd/server'], cwd=helper, env=env)

@@ -68,11 +68,13 @@ tracked files in the folder were edited by hand.
 `HUB_DEPLOY_REMOTE` and `HUB_DEPLOY_BRANCH` choose what to follow (`origin`
 and `main` by default). Results are kept in `deploy.log` and `run/deploy.json`.
 
-Two kinds of change are reported but not applied automatically:
+Some updates require additional steps after a Git update.
 
 - **`upstream/` or `scripts/build-upstream.py`**: the proxy and router are
   compiled. Run `python3 scripts/build-upstream.py`, install the artifacts,
   and restart the proxy at a quiet moment.
+- **`rust/`** contains source. Rebuild the [native helpers](../rust/README.md)
+  on the target platform and deploy each module with its matching marker.
 - **`hub-supervisor.cjs`**: takes effect the next time the services restart.
 
 ### Trusting what you pull
@@ -112,12 +114,20 @@ systemctl --user enable --now hub-proxy hub@gateway hub@monitor hub-tunnel hub-u
 ```
 
 Add `hub@portal` for a hub with a website. Build the proxy and router on the
-machine itself (`python3 scripts/build-upstream.py`); the router plugin is
-`plugins/key-router-vX.Y.Z.so`, with `store: {version: "X.Y.Z"}` under
-`plugins.configs.key-router` in `guarded-config.yaml`. `watchdog.py` is a macOS
-tool; systemd restarts a stopped service. `hub-catalog-sync.timer` runs
-`update-clis.py` every 30 minutes to keep the model lists current; it needs
-Claude Code at `~/.local/bin/claude`.
+machine itself with `python3 scripts/build-upstream.py`. Install the router
+plugin as `plugins/key-router-vX.Y.Z.so` with a matching store version under
+`plugins.configs.key-router` in the private proxy configuration.
+The watchdog understands systemd user services and launchd.
+The catalog timer runs `update-clis.py` every 30 minutes. Linux uses Node
+and npm in `~/.local/hub-tools/node/bin` and Claude Code at
+`~/.local/bin/claude`.
+
+For a dedicated host, see the optional [primary watcher](failover/README.md)
+and [resource profile](priority/README.md). The
+[retry drop-in](../examples/systemd/always-retry.conf.example) disables the
+systemd start limit for one unit. Use it only for supervised services with
+a restart delay and monitoring. A persistent startup error can otherwise
+cause indefinite retries.
 
 The tunnel unit passes `--post-quantum`, so the connection from the hub to
 Cloudflare only uses post-quantum key agreement.

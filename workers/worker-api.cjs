@@ -162,7 +162,9 @@ function createWorkerApi({workers, hub = null}) {
 
     if (parts[0] === 'analytics' && parts.length === 1) {
       if (req.method !== 'GET') throw new WorkerError(405, 'Method not allowed.');
-      return [200, await h.analytics(query)];
+      const report = await h.analytics(query);
+      if (!stillAdmin()) throw new WorkerError(401, 'A worker admin key is required.');
+      return [200, report];
     }
 
     if (parts[0] === 'accounts') {

@@ -16,12 +16,13 @@ const {createAdministration} = require('./portal/admin-service.cjs');
 const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
 const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
-const {createMetrics} = require('./portal/metrics-service.cjs');
+const {createGatewayMetrics} = require('./portal/metrics-service.cjs');
+const usagePublisher = require('./portal/ledger-publisher.cjs');
 const {createGatewayDiagnostics} = require('./portal/gateway-diagnostics.cjs');
 const {createErrorBodyCapture} = require('./portal/error-reason.cjs');
-const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta} = require('./portal/stream-inspector.cjs');
+const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta, inspectorStatus} = require('./portal/stream-inspector.cjs');
 const {createClientUsage, usageEndpoint} = require('./portal/client-usage-service.cjs');
-const {modelListKind, forwardModelList} = require('./portal/model-lists.cjs');
+const {modelListKind, forwardModelList, catalogStatus} = require('./portal/model-lists.cjs');
 const {loadHubConfig, renderClientScript} = require('./portal/hub-config.cjs');
 const {createWorkers} = require('./workers/worker-service.cjs');
 const {createWorkerApi} = require('./workers/worker-api.cjs');
@@ -54,15 +55,17 @@ let activeWorkers = 0;
 const workerRecheckMs = Math.max(100, Number(process.env.HUB_WORKER_RECHECK_MS || '5000') || 5000);
 const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
-const activity = createActivityUsage({directory});
-const metrics = createMetrics({directory});
+const activity = createActivityUsage({directory, prepareFiles: process.env.HUB_PREPARE_ACTIVITY !== '0'});
+const metrics = createGatewayMetrics({directory});
 const workers = createWorkers({directory});
 const activeInferenceActors = new Map();
 let activeInferenceTotal = 0;
 let openSockets = 0;
 // Outage forensics: health samples and failed-request reasons (no keys or bodies).
 const diagnostics = createGatewayDiagnostics({directory, backendPort,
-  gauges: () => ({inflight: activeTotal, inference: activeInferenceTotal, workersActive: activeWorkers, sockets: openSockets})});
+  gauges: () => ({inflight: activeTotal, inference: activeInferenceTotal, workersActive: activeWorkers, sockets: openSockets,
+    inspector: inspectorStatus(), historyWriter: metrics.status(),
+    usagePublisher: usagePublisher.status(), activityWriter: activity.status(), catalog: catalogStatus()})});
 
 function actorIdForKey(key) {
   if (key.kind === 'worker') return `w:${key.worker.id}`;
@@ -387,7 +390,9 @@ const server = http.createServer((req, res) => {
     const actorKey = actorIdForKey(key);
     const urlMeta = inferRequestMeta(req.url);
     const slot = urlMeta.operation === 'count_tokens' ? null : beginInference(actorKey);
-    const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model', 'stream']);
+    // Only the model is used for accounting. Stop before a potentially large
+    // input when the stream flag comes last or is absent.
+    const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model']);
     let resInspector = null, resHeaders = {};
     // Keeps the start of 4xx/5xx bodies only, to record why the proxy said no.
     const errorCapture = slot ? createErrorBodyCapture() : null;
@@ -403,7 +408,7 @@ const server = http.createServer((req, res) => {
         if (!slot) return;
         slot.release();
         const body = inspector ? inspector.result() : {};
-        const meta = inferRequestMeta(req.url, body.model, body.stream);
+        const meta = inferRequestMeta(req.url, body.model);
         let errorReason = null;
         try { errorReason = errorCapture ? errorCapture.result(stats.statusCode, resHeaders) : null; } catch (_) {}
         stats.meta = {provider: meta.provider, model: meta.model, source: key.kind === 'worker' ? 'worker' : 'member',
@@ -546,6 +551,7 @@ server.on('upgrade', (req, client, clientHead) => {
 
 // Under the supervisor, a replaced gateway finishes its requests before it exits.
 const flushAll = () => {
+  try { activity.close(); } catch (_) {}
   try { workers.flushUsage(); } catch (_) {}
   try { metrics.flush(); } catch (_) {}
   try { diagnostics.stop(); } catch (_) {}
@@ -553,9 +559,15 @@ const flushAll = () => {
   try { if (lazyProviderConnect) lazyProviderConnect.close(); } catch (_) {}
   if (headlessResumeTimer) clearInterval(headlessResumeTimer);
 };
-installGracefulDrain(server, {beforeExit: flushAll});
+// Allow already-started empty-file preparations to complete and unlink
+// themselves before process.exit. A stuck filesystem cannot block shutdown.
+function exitAfterCleanup(code) {
+  setTimeout(() => process.exit(code), 1000).unref();
+  activity.close(() => process.exit(code));
+}
+installGracefulDrain(server, {beforeExit: flushAll, exit: exitAfterCleanup});
 process.on('exit', flushAll);
-process.once('SIGTERM', () => { flushAll(); process.exit(0); });
+process.once('SIGTERM', () => { server.close(); flushAll(); exitAfterCleanup(0); });
 server.headersTimeout = 15000;
 server.requestTimeout = 0; // Long-lived model streams must not be cut off.
 server.on('connection', socket => { openSockets++; socket.once('close', () => { openSockets--; }); });

@@ -47,7 +47,7 @@ function fixture(t, count = 1) {
     if (state.loseResponse) throw new Error('response lost after provider applied reset');
     return response({code: 'reset'});
   };
-  const options = {directory, authDir, management, now: () => state.clock,
+  const options = {directory, authDir, management, now: () => state.clock, digestHour: 24,
     enqueue(id, content) { if (state.failEnqueue) throw new Error('disk unavailable'); state.alerts.push({id, content}); },
     accountLabel: () => 'Personal Codex account', afterReset: async id => { state.invalidations.push(id); }};
   return {state, directory, authDir, options, make: () => createResetCreditWatcher(options), advance: ms => { state.clock += ms; },
@@ -143,6 +143,20 @@ test('rechecks account identity before mutation and rejects disabled, removed, c
   }
 });
 
+test('a briefly disabled account gets its still-available credits back when it returns', async t => {
+  const f = fixture(t), watcher = f.make();
+  f.state.credits.get('auth0')[0].expires_at = new Date(f.state.clock + 3600000).toISOString();
+  await watcher.refresh();
+  f.state.files[0].disabled = true; await watcher.refresh();
+  assert.equal(credits(f)[0].outcome, 'unavailable');
+  const firstAlert = f.state.alerts.at(-1).id;
+  f.state.files[0].disabled = false; f.advance(5 * 60000); await watcher.refresh();
+  assert.equal(credits(f)[0].finishedAt, undefined);
+  f.advance(3600000 - 5 * 60000 - 60000); await watcher.redeemDue();
+  assert.equal(f.state.posts.length, 1); assert.equal(credits(f)[0].outcome, 'reset');
+  assert.notEqual(f.state.alerts.at(-1).id, firstAlert);
+});
+
 test('manual redemption before deadline is recognized without another POST', async t => {
   const f = fixture(t), watcher = f.make(); await watcher.refresh();
   f.state.credits.get('auth0')[0].status = 'used'; f.advance(5 * 60000);
@@ -185,4 +199,35 @@ test('details outages preserve known deadlines, account outages never authorize 
   await watcher.refresh(); await watcher.redeemDue(); assert.equal(f.state.applied, 1);
   watcher.stop(); fs.writeFileSync(path.join(f.directory, 'reset-credit-watcher.json'), '{broken');
   assert.throws(() => f.make());
+});
+
+test('daily digest lists today\'s redemptions once from 9am Mountain, skips empty days, survives restart', async t => {
+  const f = fixture(t, 2);
+  f.options.digestHour = 9;
+  // 08:59 MST on Nov 30; both credits target 12:56 / 13:05 MST that day.
+  f.state.clock = Date.parse('2026-11-30T15:59:00Z');
+  f.state.credits.get('auth0')[0].expires_at = '2026-11-30T19:57:17Z';
+  f.state.credits.get('auth1')[0].expires_at = '2026-11-30T20:06:55Z';
+  let watcher = f.make();
+  await watcher.refresh(); assert.equal(f.state.alerts.length, 0);
+  f.advance(60000); await watcher.refresh();
+  assert.equal(f.state.alerts.length, 1);
+  const [alert] = f.state.alerts;
+  assert.equal(alert.id, 'reset-digest-2026-11-30');
+  assert.match(alert.content, /scheduled today \(2\)/);
+  assert.match(alert.content, /12:56 PM MST \(expires 12:57 PM MST\)[\s\S]*1:05 PM MST/);
+  assert.doesNotMatch(alert.content, /private.example|credit0/);
+  watcher = f.make(); await watcher.refresh(); assert.equal(f.state.alerts.length, 1);
+  // Next day has nothing scheduled: no message.
+  f.advance(86400000); await watcher.refresh(); assert.equal(f.state.alerts.length, 1);
+});
+
+test('digest enqueue failure retries on the next refresh', async t => {
+  const f = fixture(t);
+  f.options.digestHour = 9;
+  f.state.clock = Date.parse('2026-11-30T17:00:00Z');
+  f.state.credits.get('auth0')[0].expires_at = '2026-11-30T23:00:00Z';
+  const watcher = f.make();
+  f.state.failEnqueue = true; await watcher.refresh(); assert.equal(f.state.alerts.length, 0);
+  f.state.failEnqueue = false; await watcher.refresh(); assert.equal(f.state.alerts.length, 1);
 });
