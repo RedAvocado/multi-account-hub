@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {createPortal} = require('./portal-service.cjs');
+const {createActivityUsage} = require('./activity-usage-service.cjs');
+const {createMemberTokenLedger} = require('./member-token-ledger.cjs');
 
 const origin = 'https://old-hub.example.com';
 const random = () => crypto.randomBytes(48).toString('base64url');
@@ -23,7 +25,7 @@ test('Google identity, browser session and one-time setup are bound to each auth
   let clock = 1000000;
   let nextIdentity;
   let adminChanges = 0;
-  const admin = {async snapshot() { return {users: [], accounts: [], version: 'a'.repeat(64)}; },
+  const admin = {async snapshot() { return {users: userList.slice(0, 2).map(({name,email}) => ({name,email})), accounts: [], version: 'a'.repeat(64)}; },
     async setPermissions() { adminChanges++; return {ok: true}; }, async setEnabled() { adminChanges++; return {ok: true}; },
     async mine(current) {return {version:'a'.repeat(64),accounts:[{email:current.email}]};},async setVisibility() {return {ok:true};}};
   const oauth = {
@@ -46,7 +48,9 @@ test('Google identity, browser session and one-time setup are bound to each auth
   const providerConnect={async start(current){providerStarts++;return {status:'waiting',provider:'codex',account:current.name};},
     async status(){return {status:'idle'};},async submit(){return {status:'exchanging'};},async cancel(){}};
   const devices={list(){return [{name:'synthetic device'}]},revoke(){deviceRevocations++;},note(){}};
-  const server = createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, claudeConnect, providerConnect, devices,
+  const activity = createActivityUsage({directory});
+  const memberTokens = createMemberTokenLedger({directory});
+  const server = createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, activity, memberTokens, claudeConnect, providerConnect, devices,
     notifyDevice:event=>enrollments.push(event), now: () => clock});
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
@@ -114,10 +118,24 @@ test('Google identity, browser session and one-time setup are bound to each auth
     assert.match(jordanPage, /id="copy-prompt"[^>]*>Copy prompt</);
     assert.doesNotMatch(jordanPage, /copy-install-prompt/, 'one setup prompt, which installs T3 Code when needed');
     assert.equal((await request('GET', '/portal/usage')).status, 403);
+    const writer = createMemberTokenLedger({directory});
+    activity.record(userList[1], {requestBytes:80, responseBytes:90});
+    writer.record(userList[1], {inputTokens:44, outputTokens:12, cachedTokens:34, totalTokens:56});
+    writer.record(userList[2], {inputTokens:50, outputTokens:11, cachedTokens:10, totalTokens:61});
+    assert.equal(writer.close(), true);
     const usageResponse = await request('GET', '/portal/usage', {cookie: jordan.cookie});
     assert.equal(usageResponse.status, 200);
     assert.equal(usageResponse.headers['cache-control'], 'no-store');
     assert.equal(JSON.parse(usageResponse.text).accounts[0].email, 'jordan@example.org');
+    const people = JSON.parse(usageResponse.text).people;
+    assert.deepEqual(people.map(p => p.name), ['riley','jordan']);
+    assert.equal(people[0].windows.day.tokens.usageSamples, 0);
+    for (const w of ['tenMinutes','day','week']) {
+      assert.equal(people[1].windows[w].requestBytes, 80);
+      assert.deepEqual(people[1].windows[w].tokens,
+        {inputTokens:44, outputTokens:12, cachedTokens:34, totalTokens:56, usageSamples:1, eligibleRequests:1});
+    }
+    assert.doesNotMatch(usageResponse.text, /keyHash|casey@example/);
     assert.equal((await request('POST', '/portal/claude/start', {cookie: jordan.cookie, headers:{origin,'x-hub-csrf':jordan.csrf}})).status, 403);
     assert.equal(claudeStarts, 0);
     assert.equal((await request('GET','/portal/accounts/mine',{cookie:jordan.cookie})).status,200);

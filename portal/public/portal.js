@@ -368,7 +368,8 @@ function rankActivity(people, period) {
   });
 }
 function activityBoard(root, self, element, number, bytes) {
-  let period = 'week', people = [];
+  let period = 'week', people = [], expanded = false;
+  const compact = new Intl.NumberFormat(undefined, {notation: 'compact', maximumSignificantDigits: 3});
   const header = element('div', undefined, 'board-header');
   const title = element('h3'), controls = element('div', undefined, 'board-periods');
   controls.setAttribute('role', 'group'); controls.setAttribute('aria-label', 'Activity period');
@@ -378,14 +379,42 @@ function activityBoard(root, self, element, number, bytes) {
     controls.append(button); return [key, button];
   });
   const body = element('div', undefined, 'board-body');
+  body.id = 'activity-results';
+  const actions = element('div', undefined, 'board-actions');
+  const toggle = element('button', 'Token details', 'secondary small');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-controls', body.id);
+  toggle.addEventListener('click', () => { expanded = !expanded; draw(); });
+  actions.append(toggle, controls);
   const intro = element('div'); intro.append(title, element('p', 'Requests · ↑ sent · ↓ received', 'board-caption'));
-  header.append(intro, controls); root.replaceChildren(header, body);
+  header.append(intro, actions); root.replaceChildren(header, body);
+  function tokenUsage(tokens, requests) {
+    const valid = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens', 'usageSamples', 'eligibleRequests']
+      .every(key => Number.isSafeInteger(tokens?.[key]) && tokens[key] >= 0) && tokens.usageSamples <= tokens.eligibleRequests;
+    const samples = valid ? tokens.usageSamples : 0;
+    const eligible = valid ? tokens.eligibleRequests : 0;
+    const coverage = eligible ? `Reports for ${number(samples)} of ${number(eligible)} tracked requests` +
+      (eligible === requests ? '' : ` (${number(requests)} requests overall)`) : 'No token reports available';
+    const partial = samples !== eligible || eligible !== requests;
+    const total = samples ? tokens.totalTokens : null;
+    const label = total === null ? 'Tokens unavailable' :
+      `${total < 10000 ? number(total) : compact.format(total)} tokens${partial ? ' · partial' : ''}`;
+    const summary = element('span', label, 'board-tokens');
+    const breakdown = samples ?
+      `${number(total)} total · ${number(tokens.inputTokens)} input (${number(tokens.cachedTokens)} cached) · ${number(tokens.outputTokens)} output` : '';
+    const details = [breakdown, coverage].filter(Boolean).join(' · ');
+    summary.title = details;
+    if (samples) summary.setAttribute('aria-label', `${number(total)} tokens${partial ? ', partial' : ''}. ${coverage}.`);
+    return {summary, details};
+  }
   function draw() {
     for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === period));
+    toggle.setAttribute('aria-expanded', String(expanded));
     const rows = rankActivity(people, period), solo = rows.length === 1;
     title.textContent = solo ? 'Member activity' : 'Team leaderboard';
     body.replaceChildren();
     if (!rows.length) { body.append(element('p', 'The board is waiting for its first member.', 'board-empty')); return; }
+    if (expanded) body.append(element('p', 'Token totals use provider reports from successful model requests. Input includes cached tokens. Older activity, failed requests and missing reports can leave gaps.', 'board-token-guide'));
     if (!rows[0].requests) body.append(element('p', 'A quiet stretch. The next request gets things moving.', 'board-empty'));
     const podium = element('div', undefined, 'board-podium'), list = element('div', undefined, 'board-list');
     const high = Math.max(...people.map(person => person.windows?.tenMinutes?.requests || 0));
@@ -405,10 +434,18 @@ function activityBoard(root, self, element, number, bytes) {
         const hot = element('span', '🔥', 'board-hot'); hot.title = `On a roll: ${high} requests in 10 minutes`; hot.setAttribute('role','img'); hot.setAttribute('aria-label', hot.title); identity.append(hot);
       }
       const count = element('strong', number(requests), 'board-count'); count.setAttribute('aria-label', `${number(requests)} requests`);
-      const traffic = element('small', `↑ ${bytes(window.requestBytes).replace(' ', ' ')} · ↓ ${bytes(window.responseBytes).replace(' ', ' ')}`, 'board-traffic');
-      traffic.title = `${bytes(window.requestBytes)} sent · ${bytes(window.responseBytes)} received`; traffic.setAttribute('aria-label', traffic.title);
+      // Legacy WebSocket records counted connections without measuring any bytes.
+      const missingBytes = requests > 0 && !window.requestBytes && !window.responseBytes;
+      const traffic = element('small', missingBytes ? 'Data unavailable' :
+        `↑ ${bytes(window.requestBytes).replace(' ', ' ')} · ↓ ${bytes(window.responseBytes).replace(' ', ' ')}`, 'board-traffic');
+      traffic.title = missingBytes ? 'No byte counts were recorded for these requests' :
+        `${bytes(window.requestBytes)} sent · ${bytes(window.responseBytes)} received`;
+      traffic.setAttribute('aria-label', traffic.title);
+      const tokens = tokenUsage(window.tokens, requests);
       const bar = element('progress', undefined, 'board-bar'); bar.max = Math.max(1, rows[0].requests); bar.value = requests; bar.setAttribute('aria-hidden', 'true');
-      row.append(identity, bar, count, traffic); (featured ? podium : list).append(row);
+      row.append(identity, bar, count, tokens.summary, traffic);
+      if (expanded) row.append(element('small', tokens.details, 'board-token-detail'));
+      (featured ? podium : list).append(row);
     }
     if (podium.childNodes.length) body.append(podium);
     if (list.childNodes.length) body.append(list);

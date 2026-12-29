@@ -16,6 +16,8 @@ const {createAdministration} = require('./portal/admin-service.cjs');
 const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
 const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
+const {createMemberTokenLedger} = require('./portal/member-token-ledger.cjs');
+const {createMemberResponse, flushMemberResponses, decoderStatus} = require('./portal/member-response.cjs');
 const {createGatewayMetrics} = require('./portal/metrics-service.cjs');
 const usagePublisher = require('./portal/ledger-publisher.cjs');
 const {createGatewayDiagnostics} = require('./portal/gateway-diagnostics.cjs');
@@ -56,6 +58,7 @@ const workerRecheckMs = Math.max(100, Number(process.env.HUB_WORKER_RECHECK_MS |
 const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const activity = createActivityUsage({directory, prepareFiles: process.env.HUB_PREPARE_ACTIVITY !== '0'});
+const memberTokens = createMemberTokenLedger({directory});
 const metrics = createGatewayMetrics({directory});
 const workers = createWorkers({directory});
 const activeInferenceActors = new Map();
@@ -65,6 +68,7 @@ let openSockets = 0;
 const diagnostics = createGatewayDiagnostics({directory, backendPort,
   gauges: () => ({inflight: activeTotal, inference: activeInferenceTotal, workersActive: activeWorkers, sockets: openSockets,
     inspector: inspectorStatus(), historyWriter: metrics.status(),
+    memberTokens: memberTokens.status(), memberDecoder: decoderStatus(),
     usagePublisher: usagePublisher.status(), activityWriter: activity.status(), catalog: catalogStatus()})});
 
 function actorIdForKey(key) {
@@ -321,6 +325,9 @@ function backendHeaders(req, upgrade, authorization) {
 
 // Workers keep their own activity ledger and last-used records, apart from members.
 const beginActivity = key => key.kind === 'worker' ? workers.beginActivity(key.worker.id) : activity.begin(key.identity);
+function recordMemberTokens(identity, usage) {
+  try { memberTokens.record(identity, usage); } catch (_) { /* Accounting must not interrupt a stream. */ }
+}
 function noteUse(key, req) {
   if (key.kind === 'worker') workers.note(key.worker.id, clientIp(req.headers));
   else devices.note(key.id, clientIp(req.headers), key.kind);
@@ -393,13 +400,22 @@ const server = http.createServer((req, res) => {
     // Only the model is used for accounting. Stop before a potentially large
     // input when the stream flag comes last or is absent.
     const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model']);
-    let resInspector = null, resHeaders = {};
+    let resInspector = null, resHeaders = {}, memberResponse = null;
+    const member = key.kind === 'worker' ? null : key.identity;
     // Keeps the start of 4xx/5xx bodies only, to record why the proxy said no.
     const errorCapture = slot ? createErrorBodyCapture() : null;
     onReqChunk = inspector ? chunk => inspector.feed(chunk) : undefined;
     onResChunk = slot ? (chunk, headers, status) => {
-      if (!resInspector) { resInspector = createResponseUsageInspector(headers); resHeaders = headers || {}; }
+      if (!resInspector) {
+        resInspector = createResponseUsageInspector(headers);
+        resHeaders = headers || {};
+        if (member && status >= 200 && status < 300) {
+          try { memberResponse = createMemberResponse(resHeaders); } catch (_) {}
+        }
+      }
       try { errorCapture.feed(chunk, status); } catch (_) {}
+      try { memberResponse?.feed(chunk); }
+      catch (_) { memberResponse?.discard(); memberResponse = null; }
       resInspector.feed(chunk);
     } : undefined;
     onDone = stats => {
@@ -409,6 +425,13 @@ const server = http.createServer((req, res) => {
         slot.release();
         const body = inspector ? inspector.result() : {};
         const meta = inferRequestMeta(req.url, body.model);
+        if (member && stats.statusCode >= 200 && stats.statusCode < 300 && !stats.failure) {
+          const done = usage => recordMemberTokens(member, usage);
+          try {
+            if (memberResponse) memberResponse.finish(meta.provider, done);
+            else done(null);
+          } catch (_) { done(null); }
+        } else memberResponse?.discard();
         let errorReason = null;
         try { errorReason = errorCapture ? errorCapture.result(stats.statusCode, resHeaders) : null; } catch (_) {}
         stats.meta = {provider: meta.provider, model: meta.model, source: key.kind === 'worker' ? 'worker' : 'member',
@@ -454,10 +477,11 @@ server.on('upgrade', (req, client, clientHead) => {
   const release = reserve(key.id, key.kind === 'worker');
   if (!release) { client.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
   client.on('close', release);
-  const finishActivity = beginActivity(key);
-  // A failed activity write must never take the gateway down.
-  client.once('close', () => { try { finishActivity(); } catch (_) {} });
   if (key.kind === 'worker') {
+    // The independent worker ledger still measures sessions. Members use
+    // the same individual turns as the inference metrics below.
+    const finishActivity = beginActivity(key);
+    client.once('close', () => { try { finishActivity(); } catch (_) {} });
     // One session can carry many model calls, so a key that is disabled,
     // deleted or expired ends its open sessions within a few seconds.
     const recheck = setInterval(() => { if (!key.valid()) client.destroy(); }, workerRecheckMs);
@@ -473,6 +497,7 @@ server.on('upgrade', (req, client, clientHead) => {
   const actorKey = actorIdForKey(key);
   let wsTurn = null;
   const wsInspector = createWsResponsesInspector({
+    collectUsage: key.kind !== 'worker',
     onTurnStart(turn) {
       const slot = beginInference(actorKey);
       wsTurn = {started: Date.now(), firstTokenAt: null, slot, provider: turn.provider, model: turn.model};
@@ -486,6 +511,13 @@ server.on('upgrade', (req, client, clientHead) => {
       wsTurn = null;
       currentTurn.slot.release();
       const ended = Date.now();
+      const durationMs = Math.max(0, ended - currentTurn.started);
+      if (key.kind !== 'worker') {
+        try {
+          activity.recordTurn(key.identity, {requestBytes: turn.requestBytes, responseBytes: turn.responseBytes, durationMs});
+        } catch (_) {}
+        if (turn.statusCode === 200 && !turn.aborted) recordMemberTokens(key.identity, turn.usage);
+      }
       metrics.record({
         provider: turn.provider || currentTurn.provider,
         model: turn.model || currentTurn.model,
@@ -493,7 +525,7 @@ server.on('upgrade', (req, client, clientHead) => {
         statusCode: turn.statusCode,
         rateLimited: turn.rateLimited === true,
         ttftMs: currentTurn.firstTokenAt !== null ? Math.max(0, currentTurn.firstTokenAt - currentTurn.started) : null,
-        durationMs: Math.max(0, ended - currentTurn.started),
+        durationMs,
         requestBytes: turn.requestBytes,
         responseBytes: turn.responseBytes,
         concurrency: currentTurn.slot.concurrency,
@@ -551,6 +583,8 @@ server.on('upgrade', (req, client, clientHead) => {
 
 // Under the supervisor, a replaced gateway finishes its requests before it exits.
 const flushAll = () => {
+  try { flushMemberResponses(); } catch (_) {}
+  try { memberTokens.close(); } catch (_) {}
   try { activity.close(); } catch (_) {}
   try { workers.flushUsage(); } catch (_) {}
   try { metrics.flush(); } catch (_) {}

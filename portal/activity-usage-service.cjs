@@ -241,6 +241,7 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
     }
   }
   function close(callback) {
+    for (const batch of turns.values()) saveTurns(batch);
     retired = true;
     closing = true;
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
@@ -307,15 +308,15 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
 
   function changedBucket(previous, event) {
     return {
-      requests: Math.min(1000000, (previous?.requests ?? 0) + 1),
-      requestBytes: Math.min(1e12, (previous?.requestBytes ?? 0) + integer(event.requestBytes, 1e9)),
-      responseBytes: Math.min(1e12, (previous?.responseBytes ?? 0) + integer(event.responseBytes, 1e9)),
-      durationMs: Math.min(1e12, (previous?.durationMs ?? 0) + integer(event.durationMs, 86400000)),
+      requests: Math.min(1000000, (previous?.requests ?? 0) + event.requests),
+      requestBytes: Math.min(1e12, (previous?.requestBytes ?? 0) + event.requestBytes),
+      responseBytes: Math.min(1e12, (previous?.responseBytes ?? 0) + event.responseBytes),
+      durationMs: Math.min(1e12, (previous?.durationMs ?? 0) + event.durationMs),
     };
   }
 
-  // Normally each write is synchronous. Only a timed-out advisory lock
-  // can enter the bounded retry queue. Keep only the identity digest,
+  // Each publish is synchronous. Only a timed-out advisory lock can
+  // enter the bounded retry queue. Keep only the identity digest,
   // original timestamp and validated numbers. Never queue a second copy
   // after rename, or retry arbitrary filesystem errors as lock contention.
   const counters = {attempted: 0, saved: 0, compact: 0, refreshed: 0, full: 0, prepared: 0, prepareFailed: 0,
@@ -347,21 +348,51 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
     retryTimer.unref();
   }
 
+  function single(event) {
+    return {requests: 1, requestBytes: integer(event.requestBytes, 1e9),
+      responseBytes: integer(event.responseBytes, 1e9), durationMs: integer(event.durationMs, 86400000)};
+  }
+
+  // One connection can complete many turns in a burst. Coalesce counters
+  // per member and original time bucket, then use the existing atomic writer.
+  // Do not keep a reference to a socket, identity object or response payload.
+  const turns = new Map();
+  function saveTurns(batch) {
+    if (!turns.delete(batch.id)) return;
+    clearTimeout(batch.timer);
+    // Use the current layout if an HTTP write already advanced its timestamp,
+    // but a delayed timer must never move a turn across a bucket boundary.
+    const at = Math.min(now(), (Math.floor(batch.at / BUCKET) + 1) * BUCKET - 1);
+    try { recordCounts(batch.key, batch.counts, Math.max(batch.at, at)); } catch (_) { /* Counted in status(). */ }
+  }
+  function recordTurn(identity, event) {
+    if (!identity?.name || !identity?.email) return;
+    const key = identityKey(identity), at = now(), counts = single(event);
+    const id = key + ':' + Math.floor(at / BUCKET);
+    const batch = turns.get(id);
+    if (batch) {
+      for (const field of Object.keys(counts)) batch.counts[field] += counts[field];
+      return;
+    }
+    if (closing || turns.size >= 256) return recordCounts(key, counts, at);
+    const next = {id, key, at, counts};
+    next.timer = setTimeout(saveTurns, 500, next);
+    next.timer.unref();
+    turns.set(id, next);
+  }
+
   function record(identity, event = {}) {
     if (!identity?.name || !identity?.email) return;
+    recordCounts(identityKey(identity), single(event), now());
+  }
+  function recordCounts(key, event, current) {
     const start = performance.now();
     counters.attempted++;
-    const current = now();
-    const key = identityKey(identity);
     try { writeActivity(key, event, current); }
     catch (error) {
       if (error.code === 'HUB_WRITER_BUSY' && !closing) {
         if (pending.length < 256) {
-          pending.push({key, current, event: {
-            requestBytes: integer(event.requestBytes, 1e9),
-            responseBytes: integer(event.responseBytes, 1e9),
-            durationMs: integer(event.durationMs, 86400000),
-          }});
+          pending.push({key, current, event});
           counters.deferred++;
           scheduleRetry();
           return;
@@ -506,7 +537,7 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
     };
   }
 
-  return {record, begin, close, status: () => ({...counters, pending: pending.length, ready: ready.length, preparing}),
+  return {record, recordTurn, begin, close, status: () => ({...counters, pending: pending.length, turnBatches: turns.size, ready: ready.length, preparing}),
     getForUser: summary, getForUsers: forUsers, identityKey};
 }
 

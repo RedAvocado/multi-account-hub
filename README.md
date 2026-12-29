@@ -289,10 +289,26 @@ minutes. It stores a private baseline, detects upgrades or downgrades, and
 queues one Discord alert per observed transition; the Usage page immediately
 uses the newly reported plan size when calculating the weighted overall bar.
 
-The same dashboard also shows activity by hub member: model request counts and
-traffic in the trailing 10 minutes, 24 hours, and 1 week. The gateway records
-aggregate counters by authenticated member without retaining prompts or
-responses, and keeps those buckets privately for 90 days.
+The team leaderboard shows requests, bytes and reported tokens by authenticated
+member over the trailing 10 minutes, 24 hours and week. A request can be an
+automated tool follow-up. Each recognized WebSocket turn counts once, including
+when a turn ends early. Empty connections add no requests. HTTP byte counts
+measure body bytes and WebSocket counts measure observed message payloads.
+Older WebSocket activity was counted at connection close without byte totals.
+Those gaps cannot be reconstructed from team-wide data.
+
+**Token details** shows input, output, cached input and the number of reports
+received for successful requests. Cached input is included in input. The gateway
+uses provider-reported usage once per response, excluding failed requests and
+token-count utilities. Missing or inconsistent reports, unsupported encodings
+and oversized events can leave partial coverage. An unavailable count is never
+estimated from traffic. This measures observed usage, not the provider's bill.
+
+The gateway retains activity buckets privately for 90 days. A separate private
+`member-tokens.json` holds up to a week of ten-minute counters keyed by the same
+member digest. It flushes about every five seconds and on orderly shutdown.
+The gateway keeps no prompts, replies or credentials in either ledger. Existing
+connections on a draining gateway use the accounting they started with.
 
 The monitor also checks Claude's paid extra usage setting. It discovers
 connected Claude accounts every minute, including disabled or unassigned ones,

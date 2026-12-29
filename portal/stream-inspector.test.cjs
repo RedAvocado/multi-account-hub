@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
-const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta} = require('./stream-inspector.cjs');
+const {createJsonFieldInspector, createWsResponsesInspector, inferRequestMeta, inspectorStatus} = require('./stream-inspector.cjs');
 
 function encodeWsFrame(payload, {opcode = 0x1, fin = true, masked = false, rsv1 = false} = {}) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
@@ -131,4 +131,108 @@ test('WebSocket error events keep the proxy status and say why the turn failed',
   ]);
   assert.equal(ends[0].errorReason.code, 'server_is_overloaded');
   assert.equal(ends[0].errorReason.retryAfterSeconds, 2);
+});
+
+const create = encodeWsFrame('{"type":"response.create","model":"gpt-test"}', {masked: true});
+const report = {input_tokens: 123, input_tokens_details: {cached_tokens: 100},
+  output_tokens: 14, output_tokens_details: {reasoning_tokens: 6}, total_tokens: 137};
+const expected = {inputTokens: 123, outputTokens: 14, cachedTokens: 100, totalTokens: 137};
+const compressed = data => zlib.deflateRawSync(data, {finishFlush: zlib.constants.Z_SYNC_FLUSH}).subarray(0, -4);
+
+test('WebSocket usage follows the matching terminal event, with a single end and unchanged decoded byte counts', () => {
+  const before = inspectorStatus();
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const delta = Buffer.from(JSON.stringify({type: 'response.output_text.delta', delta: '🧪', response: {usage: report}}));
+  for (const type of ['response.completed', 'response.done', 'response.incomplete']) {
+    for (const zip of [false, true]) {
+      const frame = data => encodeWsFrame(zip ? compressed(data) : data, {rsv1: zip});
+      const end = Buffer.from(JSON.stringify({type, response: {usage: report, output: ['discard-me']}}));
+      const wire = Buffer.concat([frame(delta), frame(delta), frame(end), frame(end)]);
+      const original = Buffer.from(wire);
+      ws.feedClient(create);
+      ws.feedServer(wire);
+      assert.deepEqual(original, wire);
+      const turn = ends.at(-1);
+      assert.equal(turn.responseBytes, delta.length * 2 + end.length);
+      assert.equal(turn.statusCode, 200);
+      assert.deepEqual(turn.usage, expected);
+      assert(!JSON.stringify(turn).includes('discard-me'));
+    }
+  }
+  ws.close();
+  assert.equal(ends.length, 6);
+  const after = inspectorStatus();
+  if (before.wsLoaded) {
+    assert(after.wsDeltas > before.wsDeltas && after.wsSingles > before.wsSingles);
+    assert.equal(after.wsFaults, before.wsFaults);
+  }
+});
+
+test('WebSocket usage survives reordered keys, fragment boundaries, interleaved ping, and byte-at-a-time delivery', () => {
+  const before = inspectorStatus();
+  const end = Buffer.from(JSON.stringify({response: {output: ['💡'.repeat(1300)], usage: report}, type: 'response.completed'}));
+  for (const zip of [false, true]) {
+    const body = zip ? compressed(end) : end;
+    const ends = [];
+    const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+    const wire = Buffer.concat([encodeWsFrame(body.subarray(0, 27), {rsv1: zip, fin: false}),
+      encodeWsFrame('ping', {opcode: 9}), encodeWsFrame(body.subarray(27), {opcode: 0})]);
+    ws.feedClient(create);
+    for (const byte of wire) ws.feedServer(Buffer.from([byte]));
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0].responseBytes, end.length);
+    assert.deepEqual(ends[0].usage, expected);
+  }
+  if (before.wsEventLoaded) {
+    const after = inspectorStatus();
+    assert(after.wsEvents > before.wsEvents);
+    assert.equal(after.wsEventFaults, before.wsEventFaults);
+  }
+});
+
+test('WebSocket usage rejects unrelated fields and malformed reports without losing completions', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  for (const event of [
+    {type: 'response.completed', usage: report, response: {output: [{usage: report}], text: JSON.stringify({usage: report})}},
+    {type: 'response.completed', response: {usage: {...report, total_tokens: 138}}},
+    {type: 'response.done'},
+    {type: 'response.incomplete', response: {usage: null}},
+    '{"type":"response.completed","response":{"usage":' + JSON.stringify(report) + '}',
+  ]) {
+    ws.feedClient(create);
+    ws.feedServer(encodeWsFrame(JSON.stringify({type: 'response.created', response: {usage: report}})));
+    ws.feedServer(encodeWsFrame(typeof event === 'string' ? event : JSON.stringify(event)));
+    assert.equal(ends.at(-1).statusCode, 200);
+    assert.equal(ends.at(-1).usage, null);
+  }
+  for (const type of ['response.failed', 'error']) {
+    ws.feedClient(create);
+    ws.feedServer(encodeWsFrame(JSON.stringify({type, response: {usage: report}})));
+    assert.equal(ends.at(-1).statusCode, 500);
+    assert.equal(ends.at(-1).usage, undefined);
+  }
+  ws.feedClient(create);
+  ws.close();
+  assert.equal(ends.at(-1).statusCode, 499);
+  assert.equal(ends.at(-1).usage, undefined);
+  assert.equal(ends.length, 8);
+});
+
+test('WebSocket usage cap skips large plain reports without losing bytes or the next turn', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const end = JSON.stringify({type: 'response.completed', response: {usage: report}});
+  for (const bytes of [524288, 524289, end.length]) {
+    const wire = encodeWsFrame(end.padEnd(bytes));
+    ws.feedClient(create);
+    for (let i = 0; i < wire.length; i += 997) ws.feedServer(wire.subarray(i, i + 997));
+    assert.equal(ends.at(-1).responseBytes, bytes);
+    assert.deepEqual(ends.at(-1).usage, bytes === 524289 ? null : expected);
+  }
+  const normal = createWsResponsesInspector({onTurnEnd: turn => ends.push(turn)});
+  normal.feedClient(create);
+  normal.feedServer(encodeWsFrame(end));
+  assert.equal(Object.hasOwn(ends.at(-1), 'usage'), false);
 });

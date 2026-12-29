@@ -197,7 +197,9 @@ button.mcp-preview:hover { color: var(--blue-hover); background: var(--blue-tint
 .provider-usage + .provider-usage { margin-top: 28px; }
 .people-usage { margin: 20px 0 26px; }
 #people-usage { margin: 8px 0 12px; }
-.board-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.board-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.board-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.board-actions button[aria-expanded=true] { background: var(--blue-tint); color: var(--blue-ink); }
 .board-header h3 { margin: 0; font-size: 17px; }
 .board-caption, .board-empty { font-size: 12px; color: var(--muted); margin: 0; }
 .board-empty { padding: 10px 0; }
@@ -208,25 +210,29 @@ button.mcp-preview:hover { color: var(--blue-hover); background: var(--blue-tint
 .board-periods button[aria-pressed=true] { background: var(--seg-on); color: var(--text); opacity: 1; box-shadow: var(--seg-shadow); }
 .board-podium { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .podium-card { --lane: var(--faint); min-width: 0; border-radius: 16px; background: var(--fill); padding: 14px 16px; display: grid; gap: 3px;
-  grid-template-rows: 1fr auto auto auto; grid-template-areas: 'identity' 'count' 'bytes' 'meter'; }
+  grid-template-columns: minmax(0,1fr); grid-template-rows: 1fr auto auto auto auto; grid-template-areas: 'identity' 'count' 'tokens' 'bytes' 'meter'; }
 .podium-card.place-1 { --lane: var(--warn); background: var(--warn-tint); }
 .podium-card.place-3 { --lane: rgb(249 115 22); background: rgba(249, 115, 22, .08); }
 .board-identity { grid-area: identity; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; min-width: 0; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 .board-you { color: var(--blue-ink); background: var(--blue-tint); padding: 0 7px; border-radius: 999px; font-size: 10.5px; font-weight: 500; }
 .board-hot { font-size: 11px; }
 .board-count { grid-area: count; font-size: 26px; font-weight: 600; line-height: 1.3; color: var(--heading); font-variant-numeric: tabular-nums; }
-.board-traffic { grid-area: bytes; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.board-traffic, .board-tokens, .board-token-detail { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: var(--body); }
+.board-traffic { grid-area: bytes; font-size: 11px; }
+.board-tokens { grid-area: tokens; font-size: 12px; font-weight: 500; }
+.board-token-guide { margin: 0 0 12px; font-size: 12px; color: var(--body); }
+.board-token-detail { grid-column: 1 / -1; font-size: 12px; padding-block: 4px; }
 .board-bar { grid-area: meter; appearance: none; border: 0; overflow: hidden; border-radius: 999px; width: 100%; height: 4px; background: var(--bar-track); color: var(--lane, var(--blue)); }
 .board-bar::-webkit-progress-bar { background: var(--bar-track); }
 .board-bar::-webkit-progress-value { background: var(--lane, var(--blue)); border-radius: 999px; }
 .board-bar::-moz-progress-bar { background: var(--lane, var(--blue)); }
 .podium-card .board-bar { margin-top: 6px; }
 .board-list { margin-top: 6px; }
-.board-row { --lane: var(--blue); display: grid; grid-template-columns: minmax(76px, 1fr) minmax(30px, 1fr) minmax(38px, .35fr) minmax(100px, .75fr);
-  grid-template-areas: 'identity meter count bytes'; align-items: center; gap: 10px; padding: 5px 12px; border-radius: 8px; }
+.board-row { --lane: var(--blue); display: grid; grid-template-columns: minmax(76px, 1fr) minmax(30px, .7fr) minmax(44px, .35fr) minmax(112px, 1fr) minmax(100px, .85fr);
+  grid-template-areas: 'identity meter count tokens bytes'; align-items: center; gap: 2px 10px; padding: 5px 12px; border-radius: 8px; }
 .board-row:nth-child(even) { background: var(--zebra); }
 .board-row .board-count { font-size: 14px; font-weight: 500; text-align: right; }
-.board-row .board-traffic { text-align: right; }
+.board-row .board-traffic, .board-row .board-tokens { text-align: right; }
 .board-rank { font-size: 12px; color: var(--muted); display: inline-block; width: 16px; }
 .usage-guide { margin: 0 0 20px; }
 .usage-guide summary { font-size: 12.5px; color: var(--muted); }
@@ -373,13 +379,13 @@ label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .p
   h1 { font-size: 26px; }
   .fields { grid-template-columns: 1fr; }
   .usage-card { grid-template-columns: 1fr; gap: 10px; }
-  .board-header { flex-wrap: wrap; }
   .board-podium { gap: 6px; }
   .podium-card { padding: 10px 9px; border-radius: 12px; }
   .podium-card .board-identity { align-content: start; font-size: 12px; }
   .podium-card .board-count { font-size: 20px; }
   .podium-card .board-traffic { font-size: 10px; }
-  .board-row { grid-template-columns: minmax(60px, 1fr) 32px minmax(28px, auto) minmax(76px, auto); gap: 5px; padding: 4px 6px; }
+  .board-row { grid-template-columns: minmax(0,1fr) minmax(20px,.4fr) auto; grid-template-areas: 'identity meter count' 'tokens bytes bytes'; gap: 2px 6px; padding: 6px; }
+  .board-row .board-tokens { text-align: left; }
   .board-row .board-traffic { font-size: 10px; }
   .account-columns { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 5px 0; }
   .usage-burn-values { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -391,6 +397,13 @@ label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .p
   .usage-burn-column::before, .usage-burn-average { color: var(--muted); font-size: 10px; }
   .usage-burn-average { display: block; }
   .usage-row { gap: 8px; } .usage-reset { font-size: 11px; }
+}
+@media (max-width: 500px) {
+  .board-podium { grid-template-columns: 1fr; }
+  .podium-card { grid-template-columns: minmax(0,1fr) minmax(0,1fr); grid-template-rows: auto auto auto;
+    grid-template-areas: 'identity count' 'tokens bytes' 'meter meter'; gap: 2px 6px; padding: 9px 12px; align-items: center; }
+  .podium-card .board-count, .podium-card .board-traffic { text-align: right; }
+  .board-periods button { padding-inline: 9px; }
 }
 /* Pause controls: compact inline duration picker and resume button. */
 .pause-controls { margin-top: 8px; }

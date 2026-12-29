@@ -1,10 +1,12 @@
 'use strict';
 
 // Passive, bounded-memory metadata inspectors for model requests.
-// Prompts, responses, headers and credentials are never buffered or stored.
+// Never store prompts, responses, headers or credentials. Server events are
+// inspected transiently within the existing 512 KiB decoded message limit.
 
 const zlib = require('node:zlib');
 const {parseErrorReason} = require('./error-reason.cjs');
+const {normalizeUsage, accumulator} = require('./member-tokens.cjs');
 const GEMINI_PATH = /^\/v1beta\/models\/(gemini-[A-Za-z0-9._-]{1,120}):(generateContent|streamGenerateContent|countTokens)$/;
 const VALID_MODEL = /^[A-Za-z0-9._:/-]{1,120}$/;
 const MAX_DEFLATE_BYTES = 256 * 1024;
@@ -479,8 +481,21 @@ function inspectEvent(buf, size) {
   return null;
 }
 
-// Passive RFC 6455 frame observer. Extracts only metadata for text messages
-// without buffering full payloads or modifying the underlying byte stream.
+// The native fast paths return only a tag and a decoded byte count. Revisit
+// just terminal messages when usage was requested. Deltas stay batched.
+function terminalUsage(type, body, bytes, compressed) {
+  if (!body || !WS_TERMINAL_OK.has(type) || bytes >= DECODED_OVERSIZE) return null;
+  try {
+    const raw = compressed ? zlib.inflateRawSync(Buffer.concat([body, DEFLATE_TAIL]),
+      {maxOutputLength: bytes, finishFlush: zlib.constants.Z_SYNC_FLUSH}) : body;
+    if (raw.length !== bytes) return null;
+    const event = JSON.parse(raw.toString('utf8'));
+    if (event?.type !== type) return null;
+    return normalizeUsage('codex', event.response?.usage);
+  } catch (_) { return null; } // Bad usage must never swallow a turn completion.
+}
+
+// Passive RFC 6455 frame observer. Never modify the underlying byte stream.
 // Only the responses observer supplies this internal handler. Public frame
 // callbacks still see each individual message, its fields and its preview.
 function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, deltas = null, client = false) {
@@ -495,9 +510,18 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
   let previewBuf = '';
   let compressedChunks = null;
   let compressedBytes = 0;
+  const collectUsage = deltas?.collectUsage === true;
+  let fragments = null;
   let broken = false;
 
+  function emitSingle(type, bytes, buf, start, end, compressed) {
+    const usage = collectUsage && WS_TERMINAL_OK.has(type)
+      ? terminalUsage(type, buf.subarray(start, end), bytes, compressed) : null;
+    onMessage({fields: {type}, bytes, usage});
+  }
+
   function startPayload() {
+    if (opcode === 1 || opcode === 2) fragments = null;
     if (opcode === 0x1) {
       msgActive = true;
       msgText = true;
@@ -519,7 +543,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
     else state = 4;
   }
 
-  function finishFrame(request = null) {
+  function finishFrame(request = null, whole = null) {
     if (opcode < 0x8 && fin && msgActive) {
       if (request) {
         if (request !== DECODED_OVERSIZE) {
@@ -527,7 +551,10 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
         }
       } else if (msgText && !msgCompressed && inspector) {
         const fields = inspector.result();
-        try { onMessage({fields, bytes: msgBytes, preview: previewBuf}); } catch (_) {}
+        const event = {fields, bytes: msgBytes, preview: previewBuf};
+        if (collectUsage) event.usage = terminalUsage(fields.type, whole || fragments?.take(), msgBytes, false);
+        fragments = null;
+        try { onMessage(event); } catch (_) {}
       } else if (msgText && msgCompressed && compressedChunks && compressedBytes > 0 && compressedBytes <= MAX_DEFLATE_BYTES) {
         try {
           // RFC 7692 messages end in a sync flush, not a final block, so
@@ -547,7 +574,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
               const tag = Math.floor(event / 2 ** 20);
               const bytes = event & 0xfffff;
               if (tag === 1) deltas.accept(bytes);
-              else onMessage({fields: {type: SINGLE_EVENTS[tag - 256]}, bytes});
+              else emitSingle(SINGLE_EVENTS[tag - 256], bytes, joined, 0, compressedBytes, true);
             }
           } else {
             const raw = event || zlib.inflateRawSync(joined.length === compressedBytes ?
@@ -555,7 +582,9 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
               {maxOutputLength: MAX_DEFLATE_BYTES * 2, finishFlush: zlib.constants.Z_SYNC_FLUSH});
             const decInspector = createJsonFieldInspector(fieldsToInspect);
             decInspector.feed(raw);
-            onMessage({fields: decInspector.result(), bytes: raw.length, preview: raw.subarray(0, 512).toString('utf8')});
+            const message = {fields: decInspector.result(), bytes: raw.length, preview: raw.subarray(0, 512).toString('utf8')};
+            if (collectUsage) message.usage = terminalUsage(message.fields.type, raw, raw.length, false);
+            onMessage(message);
           }
         } catch (_) { /* Context-takeover or malformed compressed frame: skip safely. */ }
       }
@@ -593,7 +622,8 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
                   if (single) {
                     scanStatus.wsSingles++;
                     if (tag > 260) scanStatus.wsControls++;
-                    try { onMessage({fields: {type: SINGLE_EVENTS[tag - 256]}, bytes}); } catch (_) {}
+                    const start = offset + (buf[offset + 1] === 126 ? 4 : 2);
+                    try { emitSingle(SINGLE_EVENTS[tag - 256], bytes, buf, start, offset + consumed, buf[offset] === 0xc1); } catch (_) {}
                   } else {
                     scanStatus.wsBatches++;
                     scanStatus.wsDeltas += count;
@@ -653,6 +683,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
         startPayload();
       } else if (state === 4) {
         const take = Math.min(payloadRemaining, buf.length - offset);
+        let whole = null;
         if (opcode < 0x8 && msgActive && msgText) {
           // A complete masked payload can be inspected in one call. Never
           // wait for another chunk, advance over a partial frame, or mutate it.
@@ -708,12 +739,24 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
                 used += size;
               }
             }
+            // Keep only a bounded candidate until its type is known. A
+            // complete plain message is read directly during this call.
+            // Fragmented messages own their copies across feed() calls.
+            if (collectUsage) {
+              if (msgBytes >= DECODED_OVERSIZE || (inspector.done && !WS_TERMINAL_OK.has(inspector.result().type))) {
+                fragments = null;
+              } else {
+                const part = masked ? unmaskSlice(buf, offset, take, maskKey, maskOffset) : buf.subarray(offset, offset + take);
+                if (fin && take === payloadRemaining && take === msgBytes) whole = part;
+                else (fragments ??= accumulator(DECODED_OVERSIZE - 1)).add(part);
+              }
+            }
           }
         }
         offset += take;
         maskOffset = (maskOffset + take) & 3;
         payloadRemaining -= take;
-        if (payloadRemaining === 0) finishFrame();
+        if (payloadRemaining === 0) finishFrame(null, whole);
       }
     }
   }
@@ -725,7 +768,7 @@ const WS_HANDSHAKE_EVENTS = new Set(['response.created', 'response.in_progress']
 const WS_TERMINAL_OK = new Set(['response.completed', 'response.done', 'response.incomplete']);
 const WS_TERMINAL_ERR = new Set(['response.failed', 'error']);
 
-function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} = {}) {
+function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd, collectUsage = false} = {}) {
   let activeTurn = null;
   let lastModel = null;
 
@@ -747,7 +790,7 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
     // The client supplies the model. Keep counting bytes and capturing the
     // error preview, but stop parsing server JSON as soon as the type is known.
     fieldsToInspect: ['type'],
-    onMessage({fields, bytes, preview}) {
+    onMessage({fields, bytes, preview, usage}) {
       scanStatus.wsOther++;
       if (!activeTurn) return;
       activeTurn.responseBytes += bytes;
@@ -760,6 +803,7 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
       if (WS_TERMINAL_OK.has(type)) {
         const finished = activeTurn;
         activeTurn = null;
+        if (collectUsage) finished.usage = usage || null;
         try { onTurnEnd?.({...finished, statusCode: 200, rateLimited: false, aborted: false}); } catch (_) {}
       } else if (WS_TERMINAL_ERR.has(type)) {
         const finished = activeTurn;
@@ -774,6 +818,7 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd} =
       }
     },
   }, {
+    collectUsage,
     // The first event must notify JS with exactly its own byte count. Further
     // ordinary deltas only increase the byte total until a boundary or error.
     limit() { return !activeTurn ? 0 : activeTurn.sawFirstToken ? 255 : 1; },

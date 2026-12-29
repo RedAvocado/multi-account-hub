@@ -9,6 +9,38 @@ const {createActivityUsage, RETENTION} = require('./activity-usage-service.cjs')
 
 const MINUTE = 60000;
 
+test('turn batches keep counts, bytes and time buckets through HTTP writes, overlapping workers and close', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-turn-batches-'));
+  const file = path.join(directory, 'member-usage.json');
+  let clock = Date.parse('2026-11-01T12:09:59.925Z');
+  const alice = {name:'alice', email:'alice@example.org'};
+  const bob = {name:'bob', email:'bob@example.org'};
+  const writer = () => createActivityUsage({directory, now: () => clock});
+  const a = writer(), b = writer();
+  t.after(() => {
+    a.close(); b.close();
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    fs.rmdirSync(directory);
+  });
+  for (let i=0; i<60; i++) a.recordTurn(alice, {requestBytes: 3, responseBytes: 11, durationMs: 7});
+  assert.equal(a.status().turnBatches, 1);
+  assert.equal(fs.existsSync(file), false);
+  b.recordTurn(bob, {requestBytes: 5, responseBytes: 9});
+  b.record(alice, {requestBytes: 80, responseBytes: 21, requests: 900});
+  clock += 100;
+  a.recordTurn(alice, {requestBytes: 7, responseBytes: 8});
+  b.recordTurn(alice, {requestBytes: 4, responseBytes: 1});
+  b.close(); a.close(); a.close();
+  assert.equal(a.status().saved, 2);
+  clock += MINUTE;
+  const reader = writer();
+  assert.deepEqual(reader.getForUser(alice).windows.day,
+    {requests: 63, requestBytes: 271, responseBytes: 690, durationMs: 420});
+  assert.deepEqual(reader.getForUser(alice).windows.tenMinutes,
+    {requests: 2, requestBytes: 11, responseBytes: 9, durationMs: 0});
+  assert.equal(reader.getForUser(bob).windows.day.requests, 1);
+});
+
 test('member activity aggregates rolling windows, survives restart, and keeps identities out of the ledger', t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'member-usage-'));
   t.after(() => fs.rmSync(directory, {recursive: true, force: true}));
