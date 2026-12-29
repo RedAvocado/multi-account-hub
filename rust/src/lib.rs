@@ -1,10 +1,11 @@
-//! Stateless metadata scanner. JavaScript exclusively owns all model, event,
-//! and usage interpretation. Nothing from an input survives a native call.
+//! Stateless metadata scanner. The gateway owns forwarding, routing,
+//! attribution and counters. No input survives a native call.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod client;
 #[cfg(not(test))]
 mod node;
+mod usage;
 mod ws;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

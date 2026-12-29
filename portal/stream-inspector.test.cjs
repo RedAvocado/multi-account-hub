@@ -236,3 +236,124 @@ test('WebSocket usage cap skips large plain reports without losing bytes or the 
   normal.feedServer(encodeWsFrame(end));
   assert.equal(Object.hasOwn(ends.at(-1), 'usage'), false);
 });
+
+test('terminal usage survives mixed batch and assembled messages without re-inflating native hits', t => {
+  const before = inspectorStatus(), ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const inflate = t.mock.method(zlib, 'inflateRawSync');
+  const delta = Buffer.from('{"type":"response.output_text.delta","delta":"ok"}');
+  for (const zip of [false, true]) {
+    const frame = body => encodeWsFrame(zip ? compressed(body) : body, {rsv1: zip});
+    for (const size of [0, 8192]) {
+      const end = Buffer.from(JSON.stringify({type: 'response.completed', response: {output: ['x'.repeat(size)], usage: report}}));
+      const missing = Buffer.from('{"type":"response.done","response":{}}');
+      for (const body of [end, missing]) {
+        const wire = Buffer.concat([frame(delta), frame(delta), frame(delta), frame(body)]);
+        const original = Buffer.from(wire);
+        ws.feedClient(create);
+        if (!size) ws.feedServer(wire);
+        else {
+          ws.feedServer(wire.subarray(0, -1));
+          ws.feedServer(wire.subarray(-1));
+        }
+        assert.deepEqual(wire, original);
+        assert.deepEqual(ends.at(-1).usage, body === end ? expected : null);
+        assert.equal(ends.at(-1).responseBytes, body.length + 3 * delta.length);
+      }
+    }
+  }
+  assert.equal(ends.length, 8);
+  assert.deepEqual(ends[0].usage, expected);
+  const after = inspectorStatus();
+  if (before.wsUsageLoaded) {
+    assert.equal(inflate.mock.callCount(), 0);
+    assert.equal(after.wsUsageHits - before.wsUsageHits, 4);
+    assert.equal(after.wsUsageFallbacks, before.wsUsageFallbacks);
+    assert.equal(after.wsUsageFaults, before.wsUsageFaults);
+    assert.equal(after.wsDeltas - before.wsDeltas, 24);
+  }
+});
+
+test('noncanonical terminal reports retain JavaScript semantics and never reuse another turn’s totals', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const regular = JSON.stringify({type: 'response.incomplete', response: {usage: report}});
+  const examples = [
+    [regular, expected],
+    [regular.replace('"usage"', '"us\\u0061ge"'), expected],
+    [regular.replace('123', '1.23e2'), expected],
+    [regular.replace('"usage"', '"usage":null,"usage"'), expected],
+    [regular.replace('137', '138'), null],
+    [regular.replace('"response"', '"unused"'), null],
+    ['{"type":"response.done","response":{"usage":{"input_tokens":1,"output_tokens":2}}}',
+      {inputTokens: 1, outputTokens: 2, cachedTokens: 0, totalTokens: 3}],
+    [regular.slice(0, -1), null],
+  ];
+  for (const [event, usage] of examples) {
+    for (const zip of [false, true]) {
+      const wire = encodeWsFrame(zip ? compressed(event) : event, {rsv1: zip});
+      for (const split of [0, 5]) {
+        ws.feedClient(create);
+        ws.feedServer(wire.subarray(0, split));
+        ws.feedServer(wire.subarray(split));
+        assert.deepEqual(ends.at(-1).usage, usage);
+        assert.equal(ends.at(-1).responseBytes, Buffer.byteLength(event));
+      }
+    }
+  }
+  assert.equal(ends.length, examples.length * 4);
+});
+
+if (inspectorStatus().wsUsageLoaded) test('usage addon faults fall back on the original bytes and leave the worker scanner intact', () => {
+  const source = require.resolve('./stream-inspector.cjs'), previous = require.cache[source];
+  const addon = require('../rust/hub_scan.node');
+  const body = JSON.stringify({type: 'response.completed', response: {usage: report}});
+  const wire = encodeWsFrame(compressed(body), {rsv1: true});
+  const reload = () => { delete require.cache[source]; return require(source); };
+  const batch = addon.wsBatchUsage, event = addon.wsEventUsage;
+  try {
+    for (const fault of ['throw', 'unchanged', 'invalid', 'assembled']) {
+      let armed = false;
+      addon.wsBatchUsage = (...args) => {
+        if (!armed) return batch(...args);
+        if (fault === 'throw') throw Error('deliberate');
+        if (fault === 'unchanged') return addon.wsBatch(...args.slice(0, 4), 2);
+        const result = batch(...args);
+        if (fault === 'invalid') args[4].writeUInt32LE(900, 8);
+        return result;
+      };
+      addon.wsEventUsage = (...args) => armed && fault === 'assembled' ? -1 : event(...args);
+      const api = reload(), ends = [];
+      assert.equal(api.inspectorStatus().wsUsageLoaded, true);
+      const ws = api.createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+      ws.feedClient(create);
+      ws.feedServer(wire);
+      armed = true;
+      ws.feedClient(create);
+      if (fault === 'assembled') {
+        ws.feedServer(wire.subarray(0, 5));
+        ws.feedServer(wire.subarray(5));
+      } else ws.feedServer(wire);
+      ws.feedClient(create);
+      ws.feedServer(wire);
+      assert.deepEqual(ends.map(turn => turn.usage), [expected, expected, expected]);
+      const status = api.inspectorStatus();
+      assert.equal(status.wsUsageFaults, 1);
+      assert.equal(status.wsUsageLoaded, false);
+      assert(status.wsLoaded && status.wsEventLoaded && !status.wsFaults && !status.wsEventFaults);
+    }
+    addon.wsBatchUsage = undefined;
+    const legacy = reload();
+    assert.equal(legacy.inspectorStatus().wsUsageLoaded, false);
+    assert(legacy.inspectorStatus().wsLoaded && legacy.inspectorStatus().wsEventLoaded);
+    const ends = [];
+    const ws = legacy.createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+    ws.feedClient(create);
+    ws.feedServer(wire);
+    assert.deepEqual(ends[0].usage, expected);
+  } finally {
+    addon.wsBatchUsage = batch;
+    addon.wsEventUsage = event;
+    require.cache[source] = previous;
+  }
+});

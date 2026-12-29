@@ -25,9 +25,36 @@ const scanStatus = {
   wsClientLoaded: false, wsClientCalls: 0, wsClientCompressed: 0, wsClientBytes: 0, wsClientFaults: 0,
   wsClientDecoded: 0, wsClientOversize: 0,
   wsEventLoaded: false, wsEvents: 0, wsEventDecoded: 0, wsEventOversize: 0, wsEventFaults: 0, wsControls: 0,
+  wsUsageLoaded: false, wsUsageHits: 0, wsUsageFallbacks: 0, wsUsageFaults: 0,
 };
 let nativeUnmask = null, nativeBatch = null, nativeClient = null, nativeEvent = null;
+let nativeUsage = null;
 function inspectorStatus() { return {...scanStatus}; }
+
+// These optional entry points use the extended event tags. The old scanner
+// and worker connections continue to use wsBatch and wsEvent.
+function enableNativeUsage({wsBatchUsage: batch, wsEventUsage: event}, pair, terminal) {
+  if (process.env.HUB_WS_USAGE === '0' || typeof batch !== 'function' || typeof event !== 'function') return;
+  const plain = Buffer.from('{"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}');
+  const zipped = zlib.deflateRawSync(plain, {finishFlush: zlib.constants.Z_SYNC_FLUSH}).subarray(0, -4);
+  const frame = Buffer.concat([Buffer.from([0xc1, zipped.length]), zipped]);
+  const out = Buffer.alloc(16);
+  const valid = () => out.readUInt32LE(0) === 7 && out.readUInt32LE(4) === 2 &&
+    out.readUInt32LE(8) === 3 && out.readUInt32LE(12) === 9;
+  const hit = 258 * 2 ** 20 + plain.length;
+  if (zipped.length < 126 &&
+      batch(pair, 0, pair.length, 255, out) === 2 * (2 ** 36 + 50 * 65536) + pair.length &&
+      batch(frame, 0, frame.length, 1, out) === 258 * 2 ** 36 + plain.length * 65536 + frame.length && valid() &&
+      batch(terminal, 0, terminal.length, 1, out) === 258 * 2 ** 36 + (terminal.length - 2) * 65536 + terminal.length &&
+      out.equals(Buffer.alloc(16)) &&
+      event(zipped, 0, zipped.length, out, true) === hit && valid() &&
+      event(terminal, 2, terminal.length - 2, out, false) === 258 * 2 ** 20 + terminal.length - 2 &&
+      out.equals(Buffer.alloc(16)) &&
+      event(plain, 0, plain.length, out, false) === hit && valid()) {
+    nativeUsage = {batch, event};
+    scanStatus.wsUsageLoaded = true;
+  }
+}
 
 function loadNativeScanner() {
   if (process.env.HUB_RUST_INSPECTOR === '0' || typeof process.getuid !== 'function') return null;
@@ -53,7 +80,8 @@ function loadNativeScanner() {
     if (!owned(binary) || !binary.isFile() || binary.size === 0 || binary.size > 16 * 1024 * 1024) return null;
     const actual = createHash('sha256').update(fs.readFileSync(library)).digest('hex');
     if (actual !== expected.trimEnd()) return null;
-    const {scanSkipped, unmask, wsBatch, wsClient, wsEvent} = require(library);
+    const addon = require(library);
+    const {scanSkipped, unmask, wsBatch, wsClient, wsEvent} = addon;
     // Check the ABI, including an escape across a chunk boundary.
     const nested = scanSkipped(Buffer.from('["ok"],0'), 1, 2, false, false);
     const partial = scanSkipped(Buffer.from('a\\'), 0, 1, true, false);
@@ -90,6 +118,7 @@ function loadNativeScanner() {
                 wsBatch(framed, 0, framed.length, 255, 2) === 261 * 2 ** 36 + control.length * 65536 + framed.length) {
               nativeEvent = wsEvent;
               scanStatus.wsEventLoaded = true;
+              enableNativeUsage(addon, pair, terminal);
             }
           }
         }
@@ -155,6 +184,8 @@ function skipNative(buf, start, depth, inString, escape) {
 function disableNative() {
   nativeScan = null;
   nativeUnmask = nativeBatch = nativeClient = nativeEvent = null;
+  nativeUsage = null;
+  scanStatus.wsUsageLoaded = false;
   scanStatus.wsEventLoaded = false;
   scanStatus.wsClientLoaded = false;
   scanStatus.wsLoaded = false;
@@ -448,11 +479,38 @@ const SINGLE_EVENTS = [
   'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done', 'response.reasoning_summary_text.done',
 ];
 
-// For assembled server messages only. A recognized event returns its tag and
-// decoded size. Errors and unknown events still need the original JS preview.
-function inspectEvent(buf, size) {
+function disableNativeUsage() {
+  if (!nativeUsage) return;
+  nativeUsage = null;
+  scanStatus.wsUsageLoaded = false;
+  scanStatus.wsUsageFaults++;
+}
+
+// The native scanner fills a private buffer only when returning a terminal
+// tag. Copy the numbers before any callback, then invalidate the result. A
+// missing report (zeroes) differs from a request for JS parsing (UINT32_MAX).
+function takeNativeUsage(out) {
   try {
-    const result = nativeEvent(buf, 0, size, 0, true);
+    const totalTokens = out.readUInt32LE(12);
+    out.writeUInt32LE(0xfffffffe, 12);
+    if (totalTokens === 0xffffffff) return undefined;
+    const inputTokens = out.readUInt32LE(0), outputTokens = out.readUInt32LE(4), cachedTokens = out.readUInt32LE(8);
+    if (totalTokens <= 1e9 && inputTokens + outputTokens === totalTokens && cachedTokens <= inputTokens) {
+      if (!totalTokens) return null;
+      scanStatus.wsUsageHits++;
+      return {inputTokens, outputTokens, cachedTokens, totalTokens};
+    }
+  } catch (_) { /* Fall back to the original bytes on a broken ABI. */ }
+  disableNativeUsage();
+  return undefined;
+}
+
+// For assembled compressed server messages only. Errors and unknown events
+// still need the original JS preview.
+function inspectEvent(buf, size, out) {
+  const withUsage = out && nativeUsage;
+  try {
+    const result = withUsage ? withUsage.event(buf, 0, size, out, true) : nativeEvent(buf, 0, size, 0, true);
     if (result === null) return null;
     const bound = (size + DEFLATE_TAIL.length) * 1032;
     if (result === DECODED_OVERSIZE && bound >= DECODED_OVERSIZE) {
@@ -475,13 +533,15 @@ function inspectEvent(buf, size) {
       }
     }
   } catch (_) { /* Resume at the same compressed message. */ }
+  disableNativeUsage();
+  if (withUsage) return null;
   nativeEvent = null;
   scanStatus.wsEventLoaded = false;
   scanStatus.wsEventFaults++;
   return null;
 }
 
-// The native fast paths return only a tag and a decoded byte count. Revisit
+// Compatibility path for older addons and unusual JSON formats. Revisit
 // just terminal messages when usage was requested. Deltas stay batched.
 function terminalUsage(type, body, bytes, compressed) {
   if (!body || !WS_TERMINAL_OK.has(type) || bytes >= DECODED_OVERSIZE) return null;
@@ -511,13 +571,38 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
   let compressedChunks = null;
   let compressedBytes = 0;
   const collectUsage = deltas?.collectUsage === true;
+  const usageOut = collectUsage && nativeUsage ? Buffer.alloc(16, 0xfe) : null;
   let fragments = null;
   let broken = false;
 
   function emitSingle(type, bytes, buf, start, end, compressed) {
-    const usage = collectUsage && WS_TERMINAL_OK.has(type)
-      ? terminalUsage(type, buf.subarray(start, end), bytes, compressed) : null;
+    let usage = null;
+    if (collectUsage && WS_TERMINAL_OK.has(type)) {
+      usage = usageOut && nativeUsage ? takeNativeUsage(usageOut) : undefined;
+      if (usage === undefined) {
+        if (usageOut) scanStatus.wsUsageFallbacks++;
+        usage = terminalUsage(type, buf.subarray(start, end), bytes, compressed);
+      }
+    }
     onMessage({fields: {type}, bytes, usage});
+  }
+
+  // Large or fragmented plain messages bypass wsBatch. Their type is
+  // already known, so only pass actual completions to the usage parser.
+  function plainUsage(type, body) {
+    if (!body || !WS_TERMINAL_OK.has(type) || msgBytes >= DECODED_OVERSIZE) return null;
+    if (usageOut && nativeUsage && body.length === msgBytes && !isSharedArrayBuffer(body.buffer) &&
+        !body.buffer.resizable && !body.buffer.detached) {
+      try {
+        const result = nativeUsage.event(body, 0, msgBytes, usageOut, false);
+        if (result === (256 + SINGLE_EVENTS.indexOf(type)) * 2 ** 20 + msgBytes) {
+          const usage = takeNativeUsage(usageOut);
+          if (usage !== undefined) return usage;
+        } else if (result !== null) disableNativeUsage();
+      } catch (_) { disableNativeUsage(); }
+      scanStatus.wsUsageFallbacks++;
+    }
+    return terminalUsage(type, body, msgBytes, false);
   }
 
   function startPayload() {
@@ -552,7 +637,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
       } else if (msgText && !msgCompressed && inspector) {
         const fields = inspector.result();
         const event = {fields, bytes: msgBytes, preview: previewBuf};
-        if (collectUsage) event.usage = terminalUsage(fields.type, whole || fragments?.take(), msgBytes, false);
+        if (collectUsage) event.usage = plainUsage(fields.type, whole || fragments?.take());
         fragments = null;
         try { onMessage(event); } catch (_) {}
       } else if (msgText && msgCompressed && compressedChunks && compressedBytes > 0 && compressedBytes <= MAX_DEFLATE_BYTES) {
@@ -562,7 +647,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
           const server = deltas && nativeEvent && deltas.limit();
           const joined = server && compressedChunks.length === 1 ? compressedChunks[0] :
             Buffer.concat([...compressedChunks, DEFLATE_TAIL]);
-          const event = server ? inspectEvent(joined, compressedBytes) : null;
+          const event = server ? inspectEvent(joined, compressedBytes, usageOut) : null;
           // A split payload is already copied and unmasked. Reuse that copy.
           // Single-piece payloads may have tried native inspection already.
           const hit = client && nativeClient && compressedChunks.length > 1 &&
@@ -608,7 +693,11 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
           const limit = deltas.limit();
           if (limit) {
             let packed;
-            try { packed = nativeBatch(buf, offset, buf.length, limit, nativeEvent ? 2 : 1); } catch (_) {}
+            const withUsage = usageOut && nativeUsage;
+            try {
+              packed = withUsage ? withUsage.batch(buf, offset, buf.length, limit, usageOut) :
+                nativeBatch(buf, offset, buf.length, limit, nativeEvent ? 2 : 1);
+            } catch (_) {}
             if (packed !== 0) {
               if (Number.isSafeInteger(packed) && packed > 0) {
                 const tag = Math.floor(packed / 2 ** 36);
@@ -635,9 +724,12 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
                 }
               }
               // An unavailable optimization never changes the underlying pipe.
-              nativeBatch = null;
-              scanStatus.wsLoaded = false;
-              scanStatus.wsFaults++;
+              disableNativeUsage();
+              if (!withUsage) {
+                nativeBatch = null;
+                scanStatus.wsLoaded = false;
+                scanStatus.wsFaults++;
+              }
             }
           }
         }

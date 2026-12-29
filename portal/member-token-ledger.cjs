@@ -95,8 +95,13 @@ function createMemberTokenLedger({directory, now = Date.now, flushMs = 5000} = {
 
   function record(identity, usage) {
     if (!validIdentity(identity)) return;
-    const id = identityKey(identity);
-    const stamp = Math.floor(now() / BUCKET) * BUCKET;
+    recordByKey(identityKey(identity), usage);
+  }
+
+  function recordByKey(id, usage, at = now()) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) ||
+        !Number.isSafeInteger(at) || at < 0 || at > now() + BUCKET) return;
+    const stamp = Math.floor(at / BUCKET) * BUCKET;
     counters.attempted++;
     if (!Number.isSafeInteger(stamp) || stamp < 0 || (!pending[id] &&
         (pendingUsers >= MAX_MEMBERS || pendingBuckets >= MAX_PENDING_BUCKETS))) {
@@ -200,7 +205,7 @@ function createMemberTokenLedger({directory, now = Date.now, flushMs = 5000} = {
     return result;
   }
 
-  return {record, getForUser, flush, close() { closing = true; return flush(); },
+  return {record, recordByKey, getForUser, flush, close() { closing = true; return flush(); },
     status: () => ({...counters, pending: pendingRequests, pendingBuckets})};
 }
 

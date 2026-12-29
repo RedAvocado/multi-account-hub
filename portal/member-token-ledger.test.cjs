@@ -38,6 +38,32 @@ function fixture(t) {
   return {file, directory, now, open, set: value => { current = value; }};
 }
 
+test('queued member counters use their completion bucket and reject invalid keys or timestamps', t => {
+  const {directory, now, open, set} = fixture(t);
+  const tokens = open(), activity = createActivityUsage({directory, now});
+  const id = identityKey(first);
+  set(start + BUCKET + 5);
+  const enqueue = (id, at) => {
+    tokens.recordByKey(id, usage, at);
+    activity.recordTurnByKey(id, {requestBytes: 6, responseBytes: 9}, at);
+  };
+  for (const bad of ['__proto__', 'x', '', null, [id], first.email]) enqueue(bad, now());
+  for (const bad of [-1, NaN, null, 1.5, Infinity, now() + 2 * BUCKET]) enqueue(id, bad);
+  assert.equal(activity.status().turnBatches, 0);
+  assert.equal(tokens.status().attempted, 0);
+  enqueue(id, start + BUCKET - 1);
+  enqueue(identityKey(second), now());
+  activity.close();
+  assert.ok(tokens.close());
+  const a = createActivityUsage({directory, now}), b = open();
+  assert.deepEqual(b.getForUser(first).tenMinutes, zero);
+  assert.deepEqual(b.getForUser(first).day, one);
+  assert.deepEqual(b.getForUser(second).tenMinutes, one);
+  assert.equal(a.getForUser(first).windows.tenMinutes.requests, 0);
+  assert.equal(a.getForUser(first).windows.day.requestBytes, 6);
+  assert.equal(a.getForUser(second).windows.tenMinutes.responseBytes, 9);
+});
+
 test('summary includes pending deltas, tracks missing reports and stores only private aggregates', t => {
   const {file, directory, open} = fixture(t);
   const app = open();

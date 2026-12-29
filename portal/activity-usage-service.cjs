@@ -367,7 +367,15 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
   }
   function recordTurn(identity, event) {
     if (!identity?.name || !identity?.email) return;
-    const key = identityKey(identity), at = now(), counts = single(event);
+    recordTurnByKey(identityKey(identity), event);
+  }
+  // The accounting thread receives only an identity digest and the completion
+  // time. Queuing a turn across a ten-minute boundary must not move its bytes.
+  function recordTurnByKey(key, event, at = now(), immediate = false) {
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key) ||
+        !Number.isSafeInteger(at) || at < 0 || at > now() + BUCKET) return;
+    const counts = single(event);
+    if (immediate) return recordCounts(key, counts, at);
     const id = key + ':' + Math.floor(at / BUCKET);
     const batch = turns.get(id);
     if (batch) {
@@ -527,17 +535,20 @@ function createActivityUsage({directory, now = Date.now, prepareFiles = false} =
     return users.filter(user => user?.name && user?.email).map(summary);
   }
 
-  function begin(identity) {
+  function begin(identity, onComplete) {
     const started = now();
     let finished = false;
     return (event = {}) => {
       if (finished) return;
       finished = true;
-      record(identity, {...event, durationMs: integer(event.durationMs, 86400000) || Math.max(0, now() - started)});
+      const at = now();
+      const counts = {...event, durationMs: integer(event.durationMs, 86400000) || Math.max(0, at - started)};
+      if (onComplete) onComplete(counts, at);
+      else record(identity, counts);
     };
   }
 
-  return {record, recordTurn, begin, close, status: () => ({...counters, pending: pending.length, turnBatches: turns.size, ready: ready.length, preparing}),
+  return {record, recordTurn, recordTurnByKey, begin, close, status: () => ({...counters, pending: pending.length, turnBatches: turns.size, ready: ready.length, preparing}),
     getForUser: summary, getForUsers: forUsers, identityKey};
 }
 

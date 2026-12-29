@@ -310,6 +310,24 @@ member digest. It flushes about every five seconds and on orderly shutdown.
 The gateway keeps no prompts, replies or credentials in either ledger. Existing
 connections on a draining gateway use the accounting they started with.
 
+With the native publisher enabled, a dedicated gateway thread saves member
+activity and token reports. The gateway forwards WebSocket frames first.
+The native scanner can read usage from the decoded completion it already has.
+Only a member digest, completion timestamp and counters go to the writer.
+The WebSocket activity batch lasts up to 500 ms. HTTP activity keeps one write
+per completion, independent of token decoding. Shutdown waits for
+pending accounting within a bounded grace period.
+
+The queue holds up to 512 records, with at most 64 in flight. If the writer
+stops responding or the queue fills, unsent records use the original local
+ledgers. A worker crash can lose unflushed records. The gateway reports an
+upper bound in `memberAccounting.uncertain` and avoids replaying an ambiguous
+batch. Check `memberAccounting` for readiness, backlog and fallback counts,
+`memberTokens` for report coverage and `inspector.wsUsageFaults` for scanner
+errors. Worker diagnostics can lag by a second. To use the previous paths,
+set `HUB_MEMBER_BACKGROUND=0` or `HUB_WS_USAGE=0` before gateway startup.
+Installations without the optional native modules use the local paths.
+
 The monitor also checks Claude's paid extra usage setting. It discovers
 connected Claude accounts every minute, including disabled or unassigned ones,
 and checks each account's provider setting every five minutes. For Pro and Max

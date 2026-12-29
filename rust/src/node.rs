@@ -224,14 +224,40 @@ unsafe fn invoke_unmask(env: Handle, args: Args) -> Option<Handle> {
     }
 }
 
+// SAFETY: only from a rooted callback, after releasing the input borrow.
+// Validate the scratch view only on returned terminals. No output access
+// for deltas, control events, pending lookahead or an unsupported message.
+unsafe fn write_report(
+    env: Handle,
+    input: Handle,
+    output: Handle,
+    report: super::usage::Report,
+) -> Option<()> {
+    let (src, len) = unsafe { view(env, input)? };
+    let (dst, size) = unsafe { view(env, output)? };
+    if size != 16
+        || ((dst as usize) < (src as usize).checked_add(len)?
+            && (src as usize) < (dst as usize).checked_add(size)?)
+    {
+        return None;
+    }
+    let words = report.map(u32::to_le);
+    // SAFETY: the destination is an unshared 16-byte Uint8Array separate
+    // from the input. No JS call happens while writing the whole record.
+    // Copy as bytes so the output does not need u32 alignment.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst.cast_mut(), size) };
+    Some(())
+}
+
 // SAFETY: arguments are rooted by the Node callback. The input borrow ends
 // before invoking any further Node API. No JS data survives the call.
-unsafe fn invoke_ws(env: Handle, args: Args) -> Option<Handle> {
+unsafe fn invoke_ws<const USAGE: bool>(env: Handle, args: Args) -> Option<Handle> {
+    let mut report = [0; 4];
     let packed = unsafe {
         let start = integer(env, args[1], u32::MAX as u64)? as usize;
         let end = integer(env, args[2], u32::MAX as u64)? as usize;
         let limit = integer(env, args[3], super::ws::MAX_RUN as u64)? as usize;
-        let version = integer(env, args[4], 2)?;
+        let version = if USAGE { 2 } else { integer(env, args[4], 2)? };
         if version == 0 || start >= end || limit == 0 {
             return None;
         }
@@ -241,40 +267,61 @@ unsafe fn invoke_ws(env: Handle, args: Args) -> Option<Handle> {
         }
         let payload = std::slice::from_raw_parts(data.add(start), end - start);
         if version == 2 {
-            super::ws::run::<true>(payload, limit)
+            super::ws::run::<true>(payload, limit, USAGE.then_some(&mut report))
         } else {
-            super::ws::run::<false>(payload, limit)
+            super::ws::run::<false>(payload, limit, None)
         }
     };
     let mut output = null_mut();
     unsafe {
         ok(napi_create_double(env, packed as f64, &mut output))?;
+        if USAGE && matches!(packed >> 36, 258..=260) {
+            write_report(env, args[0], args[4], report)?;
+        }
     }
     Some(output)
 }
 unsafe extern "C" fn ws_batch(env: Handle, info: Handle) -> Handle {
-    unsafe { invoke(env, info, invoke_ws) }
+    unsafe { invoke(env, info, invoke_ws::<false>) }
+}
+unsafe extern "C" fn ws_batch_usage(env: Handle, info: Handle) -> Handle {
+    unsafe { invoke(env, info, invoke_ws::<true>) }
 }
 
 // SAFETY: the callback roots the input. No JS calls while borrowing the
 // payload. A decoded fallback is an owned Vec independent of the borrowed input.
-unsafe fn invoke_payload<const SERVER: bool>(env: Handle, args: Args) -> Option<Handle> {
+unsafe fn invoke_payload<const SERVER: bool, const USAGE: bool>(
+    env: Handle,
+    args: Args,
+) -> Option<Handle> {
+    let mut report = [0; 4];
     let mut compressed = false;
     let result = unsafe {
         let start = integer(env, args[1], u32::MAX as u64)? as usize;
-        let n = integer(env, args[2], super::client::MAX_WIRE as u64)? as usize;
-        let key = integer(env, args[3], u32::MAX as u64)? as u32;
         ok(napi_get_value_bool(env, args[4], &mut compressed))?;
+        let bound = if USAGE && !compressed {
+            super::client::MAX_DECODED
+        } else {
+            super::client::MAX_WIRE
+        };
+        let n = integer(env, args[2], bound as u64)? as usize;
+        let key = if USAGE {
+            0
+        } else {
+            integer(env, args[3], u32::MAX as u64)? as u32
+        };
         let (data, len) = view(env, args[0])?;
         if n == 0 || start.checked_add(n)? > len {
             return None;
         }
         let payload = std::slice::from_raw_parts(data.add(start), n);
-        if SERVER {
+        if USAGE && !compressed {
+            super::ws::plain(payload, &mut report)?
+        } else if SERVER {
             if key != 0 || !compressed {
                 return None;
             }
-            super::ws::message(payload)?
+            super::ws::message(payload, USAGE.then_some(&mut report))?
         } else {
             super::client::inspect(payload, key, compressed)?
         }
@@ -289,6 +336,9 @@ unsafe fn invoke_payload<const SERVER: bool>(env: Handle, args: Args) -> Option<
             let number = ((tag << 20) | bytes) as f64;
             unsafe {
                 ok(napi_create_double(env, number, &mut output))?;
+                if USAGE && matches!(tag, 258..=260) {
+                    write_report(env, args[0], args[3], report)?;
+                }
             }
             return Some(output);
         }
@@ -354,11 +404,14 @@ unsafe fn invoke_payload<const SERVER: bool>(env: Handle, args: Args) -> Option<
 }
 
 unsafe extern "C" fn ws_client(env: Handle, info: Handle) -> Handle {
-    unsafe { invoke(env, info, invoke_payload::<false>) }
+    unsafe { invoke(env, info, invoke_payload::<false, false>) }
 }
 
 unsafe extern "C" fn ws_event(env: Handle, info: Handle) -> Handle {
-    unsafe { invoke(env, info, invoke_payload::<true>) }
+    unsafe { invoke(env, info, invoke_payload::<true, false>) }
+}
+unsafe extern "C" fn ws_event_usage(env: Handle, info: Handle) -> Handle {
+    unsafe { invoke(env, info, invoke_payload::<true, true>) }
 }
 
 type Operation = unsafe fn(Handle, Args) -> Option<Handle>;
@@ -412,6 +465,8 @@ unsafe extern "C" fn napi_register_module_v1(env: Handle, exports: Handle) -> Ha
         (c"wsBatch", ws_batch as Callback),
         (c"wsClient", ws_client as Callback),
         (c"wsEvent", ws_event as Callback),
+        (c"wsBatchUsage", ws_batch_usage as Callback),
+        (c"wsEventUsage", ws_event_usage as Callback),
     ] {
         let mut function = null_mut();
         unsafe {

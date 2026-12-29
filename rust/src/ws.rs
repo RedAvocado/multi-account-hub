@@ -1,6 +1,8 @@
 //! Recognize server messages and group consecutive small deltas only.
 //! All other frames are handled by the unchanged streaming observer.
 
+use super::usage::{self, Report};
+
 const FRAME: usize = 4096;
 pub(crate) const MAX_RUN: usize = 255;
 extern "C" {
@@ -98,36 +100,59 @@ fn classify<const EXTENDED: bool>(b: &[u8]) -> Option<usize> {
     None
 }
 
+fn observe<const EXTENDED: bool>(
+    body: &[u8],
+    usage: Option<&mut Report>,
+) -> Option<(usize, usize)> {
+    let tag = classify::<EXTENDED>(body)?;
+    if let Some(out) = usage {
+        let name: &[u8] = match tag {
+            COMPLETED => b"response.completed",
+            DONE => b"response.done",
+            INCOMPLETE => b"response.incomplete",
+            _ => return Some((tag, body.len())),
+        };
+        *out = usage::read(body, name);
+    }
+    Some((tag, body.len()))
+}
+
+pub(crate) fn plain(body: &[u8], usage: &mut Report) -> Option<super::client::Observation> {
+    let (tag, bytes) = observe::<true>(body, Some(usage))?;
+    Some(super::client::Observation::Event { tag, bytes })
+}
+
 // After frame reassembly, inspect one compressed message up to the same
 // limits as Node. Unknown events and errors keep their original JS preview.
-pub(crate) fn message(body: &[u8]) -> Option<super::client::Observation> {
+pub(crate) fn message(
+    body: &[u8],
+    usage: Option<&mut Report>,
+) -> Option<super::client::Observation> {
     use super::client::{inflate, Observation, MAX_DECODED};
     let raw = inflate(body, 0)?;
     if raw.len() > MAX_DECODED {
         return Some(Observation::TooLarge);
     }
-    Some(match classify::<true>(&raw) {
-        Some(tag) => Observation::Event {
-            tag,
-            bytes: raw.len(),
-        },
+    Some(match observe::<true>(&raw, usage) {
+        Some((tag, bytes)) => Observation::Event { tag, bytes },
         None => Observation::Decoded(raw),
     })
 }
 
-fn inspect<const EXTENDED: bool>(body: &[u8], compressed: bool) -> Option<(usize, usize)> {
+fn inspect<const EXTENDED: bool>(
+    body: &[u8],
+    compressed: bool,
+    usage: Option<&mut Report>,
+) -> Option<(usize, usize)> {
     if !compressed {
-        return Some((classify::<EXTENDED>(body)?, body.len()));
+        return observe::<EXTENDED>(body, usage);
     }
     // A single stored block followed by the start of an empty sync block.
     if body.first() == Some(&0) && body.len() >= 6 && body.last() == Some(&0) {
         let length = u16::from_le_bytes([body[1], body[2]]);
         let check = u16::from_le_bytes([body[3], body[4]]);
         if length == !check && length as usize + 6 == body.len() {
-            return Some((
-                classify::<EXTENDED>(&body[5..body.len() - 1])?,
-                length as usize,
-            ));
+            return observe::<EXTENDED>(&body[5..body.len() - 1], usage);
         }
     }
     if body.len() > FRAME {
@@ -151,12 +176,16 @@ fn inspect<const EXTENDED: bool>(body: &[u8], compressed: bool) -> Option<(usize
     if n == 0 || n > FRAME {
         return None;
     }
-    Some((classify::<EXTENDED>(&dst[..n])?, n))
+    observe::<EXTENDED>(&dst[..n], usage)
 }
 
 // Return wire bytes, decoded bytes, and a tag in one exactly representable
 // integer (16, 20, 9 bits). Never consume the first unrecognized frame.
-pub(crate) fn run<const EXTENDED: bool>(b: &[u8], limit: usize) -> u64 {
+pub(crate) fn run<const EXTENDED: bool>(
+    b: &[u8],
+    limit: usize,
+    mut usage: Option<&mut Report>,
+) -> u64 {
     let Some(&first) = b.first() else { return 0 };
     if !matches!(first, 0x81 | 0xc1) {
         return 0;
@@ -178,7 +207,11 @@ pub(crate) fn run<const EXTENDED: bool>(b: &[u8], limit: usize) -> u64 {
         if n == 0 || n > FRAME || n + h > data.len() || wire + h + n > 65535 {
             break;
         }
-        let Some((tag, decoded)) = inspect::<EXTENDED>(&data[h..h + n], first == 0xc1) else {
+        // A terminal event after a run of deltas is only a lookahead.
+        // Only the first frame can return a single-event tag and report.
+        let Some((tag, decoded)) =
+            inspect::<EXTENDED>(&data[h..h + n], first == 0xc1, usage.take())
+        else {
             break;
         };
         if tag != 1 {
@@ -205,7 +238,7 @@ mod tests {
         encoded.extend((!n).to_le_bytes());
         encoded.extend(input);
         encoded.push(0);
-        match message(&encoded) {
+        match message(&encoded, None) {
             Some(super::super::client::Observation::Event { tag, bytes }) => {
                 assert_eq!((tag, bytes), (COMPLETED, input.len()));
             }
@@ -214,6 +247,25 @@ mod tests {
         assert_eq!(classify::<true>(br#"{"type":"response.failed"}"#), None);
         assert_eq!(classify::<true>(br#"{"type":"error"}"#), None);
     }
+    #[test]
+    fn usage_follows_only_the_returned_terminal() {
+        let terminal = br#"{"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3}}}"#;
+        let delta = br#"{"type":"response.output_text.delta"}"#;
+        let mut wire = vec![129, delta.len() as u8];
+        wire.extend_from_slice(delta);
+        wire.extend_from_slice(&[129, terminal.len() as u8]);
+        wire.extend_from_slice(terminal);
+        let mut out = [42; 4];
+        let count = run::<true>(&wire, 255, Some(&mut out));
+        assert_eq!(count >> 36, 1);
+        assert_eq!(out, [42; 4]);
+        let packed = run::<true>(&wire[delta.len() + 2..], 255, Some(&mut out));
+        assert_eq!(packed >> 36, COMPLETED as u64);
+        assert_eq!(out, [2, 3, 0, 5]);
+        plain(br#"{"type":"response.done"}"#, &mut out).unwrap();
+        assert_eq!(out, [0; 4]);
+    }
+
     #[test]
     fn restricted_delta_types() {
         assert_eq!(
@@ -238,13 +290,13 @@ mod tests {
         for i in 0..msg.len() {
             let b = [msg.as_slice(), &msg[..i]].concat();
             assert_eq!(
-                run::<false>(&b, 255),
+                run::<false>(&b, 255, None),
                 msg.len() as u64 | ((body.len() as u64) << 16) | 1 << 36
             );
         }
         let many = msg.repeat(300);
-        assert_eq!(run::<false>(&many, 900) >> 36, 255);
-        assert_eq!(run::<false>(&many, 1) >> 36, 1);
-        assert_eq!(run::<false>(&many, 0), 0);
+        assert_eq!(run::<false>(&many, 900, None) >> 36, 255);
+        assert_eq!(run::<false>(&many, 1, None) >> 36, 1);
+        assert_eq!(run::<false>(&many, 0, None), 0);
     }
 }

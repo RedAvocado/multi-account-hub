@@ -206,7 +206,8 @@ def main():
         device = directory / 'devices' / (hashlib.sha256(DEVICE.encode()).hexdigest() + '.json')
         device.write_bytes(encode({'name': 'bob', 'email': 'bob@example.org', 'enabled': True}))
         env = {'HOME': tmp, 'HUB_GATEWAY_DIR': tmp, 'PATH': os.environ['PATH'],
-               'HUB_RUST_INSPECTOR': os.environ.get('HUB_RUST_INSPECTOR', '1')}
+               **{flag: os.environ.get(flag, '1') for flag in
+                  ('HUB_RUST_INSPECTOR', 'HUB_MEMBER_BACKGROUND', 'HUB_WS_USAGE')}}
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         try:
             exercise(backend, env)

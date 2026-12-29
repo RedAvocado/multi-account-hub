@@ -15,7 +15,8 @@ const {createDevices, clientIp} = require('./portal/device-service.cjs');
 const {createAdministration} = require('./portal/admin-service.cjs');
 const {createUsage} = require('./portal/usage-service.cjs');
 const {createUsageHistory} = require('./portal/usage-history-service.cjs');
-const {createActivityUsage} = require('./portal/activity-usage-service.cjs');
+const {createActivityUsage, identityKey} = require('./portal/activity-usage-service.cjs');
+const {createMemberAccounting} = require('./portal/member-accounting.cjs');
 const {createMemberTokenLedger} = require('./portal/member-token-ledger.cjs');
 const {createMemberResponse, flushMemberResponses, decoderStatus} = require('./portal/member-response.cjs');
 const {createGatewayMetrics} = require('./portal/metrics-service.cjs');
@@ -59,6 +60,8 @@ const devices = createDevices({directory});
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const activity = createActivityUsage({directory, prepareFiles: process.env.HUB_PREPARE_ACTIVITY !== '0'});
 const memberTokens = createMemberTokenLedger({directory});
+const accounting = createMemberAccounting({directory, activity, memberTokens,
+  background: process.env.HUB_MEMBER_BACKGROUND !== '0'});
 const metrics = createGatewayMetrics({directory});
 const workers = createWorkers({directory});
 const activeInferenceActors = new Map();
@@ -68,7 +71,7 @@ let openSockets = 0;
 const diagnostics = createGatewayDiagnostics({directory, backendPort,
   gauges: () => ({inflight: activeTotal, inference: activeInferenceTotal, workersActive: activeWorkers, sockets: openSockets,
     inspector: inspectorStatus(), historyWriter: metrics.status(),
-    memberTokens: memberTokens.status(), memberDecoder: decoderStatus(),
+    memberTokens: accounting.tokenStatus(), memberAccounting: accounting.status(), memberDecoder: decoderStatus(),
     usagePublisher: usagePublisher.status(), activityWriter: activity.status(), catalog: catalogStatus()})});
 
 function actorIdForKey(key) {
@@ -324,9 +327,9 @@ function backendHeaders(req, upgrade, authorization) {
 }
 
 // Workers keep their own activity ledger and last-used records, apart from members.
-const beginActivity = key => key.kind === 'worker' ? workers.beginActivity(key.worker.id) : activity.begin(key.identity);
-function recordMemberTokens(identity, usage) {
-  try { memberTokens.record(identity, usage); } catch (_) { /* Accounting must not interrupt a stream. */ }
+function memberDigest(identity) {
+  if (typeof identity?.name !== 'string' || !identity.name || typeof identity.email !== 'string' || !identity.email) return null;
+  try { return identityKey(identity); } catch (_) { return null; }
 }
 function noteUse(key, req) {
   if (key.kind === 'worker') workers.note(key.worker.id, clientIp(req.headers));
@@ -393,7 +396,9 @@ const server = http.createServer((req, res) => {
   }
   let onDone, onReqChunk, onResChunk;
   if (tracksActivity(req)) {
-    const finishActivity = beginActivity(key);
+    const memberId = key.kind === 'worker' ? null : memberDigest(key.identity);
+    const finishActivity = key.kind === 'worker' ? workers.beginActivity(key.worker.id) :
+      activity.begin(key.identity, (event, at) => accounting.recordHttp(memberId, event, at));
     const actorKey = actorIdForKey(key);
     const urlMeta = inferRequestMeta(req.url);
     const slot = urlMeta.operation === 'count_tokens' ? null : beginInference(actorKey);
@@ -401,7 +406,6 @@ const server = http.createServer((req, res) => {
     // input when the stream flag comes last or is absent.
     const inspector = urlMeta.operation === 'count_tokens' ? null : createJsonFieldInspector(['model']);
     let resInspector = null, resHeaders = {}, memberResponse = null;
-    const member = key.kind === 'worker' ? null : key.identity;
     // Keeps the start of 4xx/5xx bodies only, to record why the proxy said no.
     const errorCapture = slot ? createErrorBodyCapture() : null;
     onReqChunk = inspector ? chunk => inspector.feed(chunk) : undefined;
@@ -409,7 +413,7 @@ const server = http.createServer((req, res) => {
       if (!resInspector) {
         resInspector = createResponseUsageInspector(headers);
         resHeaders = headers || {};
-        if (member && status >= 200 && status < 300) {
+        if (memberId && status >= 200 && status < 300) {
           try { memberResponse = createMemberResponse(resHeaders); } catch (_) {}
         }
       }
@@ -425,8 +429,11 @@ const server = http.createServer((req, res) => {
         slot.release();
         const body = inspector ? inspector.result() : {};
         const meta = inferRequestMeta(req.url, body.model);
-        if (member && stats.statusCode >= 200 && stats.statusCode < 300 && !stats.failure) {
-          const done = usage => recordMemberTokens(member, usage);
+        if (memberId && stats.statusCode >= 200 && stats.statusCode < 300 && !stats.failure) {
+          const ended = Date.now();
+          const done = usage => {
+            try { accounting.recordTokens(memberId, usage, ended); } catch (_) {}
+          };
           try {
             if (memberResponse) memberResponse.finish(meta.provider, done);
             else done(null);
@@ -480,7 +487,7 @@ server.on('upgrade', (req, client, clientHead) => {
   if (key.kind === 'worker') {
     // The independent worker ledger still measures sessions. Members use
     // the same individual turns as the inference metrics below.
-    const finishActivity = beginActivity(key);
+    const finishActivity = workers.beginActivity(key.worker.id);
     client.once('close', () => { try { finishActivity(); } catch (_) {} });
     // One session can carry many model calls, so a key that is disabled,
     // deleted or expired ends its open sessions within a few seconds.
@@ -495,9 +502,12 @@ server.on('upgrade', (req, client, clientHead) => {
   pendingClient.on('error', () => client.destroy());
   client.pipe(pendingClient);
   const actorKey = actorIdForKey(key);
+  // Compute the ledger key once per socket. Only this digest and numeric
+  // counters are needed to account for any number of completed turns.
+  const memberId = key.kind === 'worker' ? null : memberDigest(key.identity);
   let wsTurn = null;
   const wsInspector = createWsResponsesInspector({
-    collectUsage: key.kind !== 'worker',
+    collectUsage: memberId !== null,
     onTurnStart(turn) {
       const slot = beginInference(actorKey);
       wsTurn = {started: Date.now(), firstTokenAt: null, slot, provider: turn.provider, model: turn.model};
@@ -512,11 +522,8 @@ server.on('upgrade', (req, client, clientHead) => {
       currentTurn.slot.release();
       const ended = Date.now();
       const durationMs = Math.max(0, ended - currentTurn.started);
-      if (key.kind !== 'worker') {
-        try {
-          activity.recordTurn(key.identity, {requestBytes: turn.requestBytes, responseBytes: turn.responseBytes, durationMs});
-        } catch (_) {}
-        if (turn.statusCode === 200 && !turn.aborted) recordMemberTokens(key.identity, turn.usage);
+      if (memberId) {
+        try { accounting.recordTurn(memberId, turn, durationMs, ended); } catch (_) {}
       }
       metrics.record({
         provider: turn.provider || currentTurn.provider,
@@ -557,12 +564,12 @@ server.on('upgrade', (req, client, clientHead) => {
     for (let i = 0; i < reply.rawHeaders.length; i += 2) client.write(`${reply.rawHeaders[i]}: ${reply.rawHeaders[i + 1]}\r\n`);
     client.write('\r\n');
     if (backendHead.length) {
-      try { wsInspector.feedServer(backendHead); } catch (_) {}
       client.write(backendHead);
+      try { wsInspector.feedServer(backendHead); } catch (_) {}
     }
     if (clientHead.length) {
-      try { wsInspector.feedClient(clientHead); } catch (_) {}
       backend.write(clientHead);
+      try { wsInspector.feedClient(clientHead); } catch (_) {}
     }
     pendingClient.pipe(backend).pipe(client);
     pendingClient.on('data', chunk => { try { wsInspector.feedClient(chunk); } catch (_) {} });
@@ -584,7 +591,7 @@ server.on('upgrade', (req, client, clientHead) => {
 // Under the supervisor, a replaced gateway finishes its requests before it exits.
 const flushAll = () => {
   try { flushMemberResponses(); } catch (_) {}
-  try { memberTokens.close(); } catch (_) {}
+  try { accounting.close(); } catch (_) {}
   try { activity.close(); } catch (_) {}
   try { workers.flushUsage(); } catch (_) {}
   try { metrics.flush(); } catch (_) {}
@@ -593,11 +600,14 @@ const flushAll = () => {
   try { if (lazyProviderConnect) lazyProviderConnect.close(); } catch (_) {}
   if (headlessResumeTimer) clearInterval(headlessResumeTimer);
 };
-// Allow already-started empty-file preparations to complete and unlink
-// themselves before process.exit. A stuck filesystem cannot block shutdown.
+// Let the background ledger finish its last batch and the foreground writer
+// remove its prepared files. A stuck filesystem cannot block shutdown.
 function exitAfterCleanup(code) {
-  setTimeout(() => process.exit(code), 1000).unref();
-  activity.close(() => process.exit(code));
+  let remaining = 2;
+  const done = () => { if (--remaining === 0) process.exit(code); };
+  setTimeout(() => process.exit(code), 3000);
+  activity.close(done);
+  accounting.close(done);
 }
 installGracefulDrain(server, {beforeExit: flushAll, exit: exitAfterCleanup});
 process.on('exit', flushAll);
