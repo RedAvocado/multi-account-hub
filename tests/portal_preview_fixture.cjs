@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {createPortal} = require('../portal/portal-service.cjs');
 const {createMetrics} = require('../portal/metrics-service.cjs');
+const {createModelPicker} = require('../portal/model-picker-service.cjs');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'multi-account-hub-preview-'));
 const port = Number(process.env.HUB_PREVIEW_PORT || 18765);
 const identity = process.env.HUB_PREVIEW_MEMBER === '1' ? 'jordan' : 'riley';
@@ -76,6 +77,12 @@ for (let h = 23; h >= 0; h--) {
 }
 previewNow = baseNow;
 metrics.flush();
-const server=createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, activity, metrics, providerConnect, devices});
+const sampleLists = {
+  claude: {data: [['claude-opus-5-6','Claude Opus 5.6'],['claude-sonnet-5-6','Claude Sonnet 5.6'],['claude-haiku-5-5','Claude Haiku 5.5'],['claude-opus-5-5','Claude Opus 5.5'],['claude-sonnet-5','Claude Sonnet 5']].map(([id,display_name])=>({id,display_name}))},
+  codex: {models: [['gpt-6.3-astra','GPT 6.3 Astra'],['gpt-6.2-sol','GPT 6.2 Sol'],['gpt-6.2-astra','GPT 6.2 Astra']].map(([slug,display_name])=>({slug,display_name,visibility:'list'}))},
+  gemini: {models: [['gemini-4-neon-high','Gemini 4 Neon (High)'],['gemini-4-neon-low','Gemini 4 Neon (Low)'],['gemini-3.8-flash','Gemini 3.8 Flash'],['gemini-3-flash','Gemini 3 Flash']].map(([id,displayName])=>({name:'models/'+id,displayName}))},
+};
+const modelPicker=createModelPicker({directory,fetchList:async app=>sampleLists[app]});
+const server=createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, activity, metrics, providerConnect, devices, modelPicker});
 server.listen(port,'127.0.0.1');
 process.on('SIGINT',()=>server.close(()=>{fs.rmSync(directory,{recursive:true,force:true});process.exit(0);}));

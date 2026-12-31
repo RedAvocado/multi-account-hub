@@ -37,7 +37,7 @@ function browserCookie(name, value, seconds) {
   return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${seconds}`;
 }
 
-function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, memberTokens, metrics, claudeConnect, providerConnect, devices, notifyDevice, passwords: passwordStore, now = Date.now}) {
+function createPortal({directory, origin, callbackOrigin = origin, callbackPath = '/oauth/callback', sites: siteList, workspaceDomain, oauth, admin, usage, activity, memberTokens, metrics, claudeConnect, providerConnect, devices, modelPicker, notifyDevice, passwords: passwordStore, now = Date.now}) {
   const passwords = passwordStore || createPasswords({directory, now});
   // Each site is a public address for this same website. Sign-in, CSRF and
   // redirects stay on the address the browser used.
@@ -256,7 +256,7 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
         + `<button id="password-submit" type="submit" class="secondary">Sign in with email</button><p id="password-status" class="status" role="status"></p></form>`
         + `<p class="note">Email sign-in works only for addresses an administrator has allowed. Ask them for a one-time password if you don't have one.</p></section></main>`, '<script src="/password-login.js" defer></script>');
     }
-    const admin = current.isAdmin ? `<section class="card" id="admin"><h2>Team access</h2><p class="lead">Choose which shared accounts each person can use. Personal accounts stay with their owners.</p><div id="admin-list"><p class="muted">Loading access settings…</p></div><p id="admin-status" class="status" role="status"></p></section><section class="card" id="admin-devices"><div class="card-heading"><div><h2>Computers</h2><p class="lead">Registered computers and the address each was last seen from.</p></div><button id="devices-refresh" type="button" class="secondary small">Refresh</button></div><div id="devices-list"><p class="muted">Loading computers…</p></div><p class="note">The hub computer may also use a direct local connection, which is not listed. Addresses can change and are never used as an access rule.</p><p id="devices-status" class="status" role="status"></p></section>` : '';
+    const admin = current.isAdmin ? `<section class="card" id="admin"><h2>Team access</h2><p class="lead">Choose which shared accounts each person can use. Personal accounts stay with their owners.</p><div id="admin-list"><p class="muted">Loading access settings…</p></div><p id="admin-status" class="status" role="status"></p></section><section class="card" id="admin-models"><div class="card-heading"><div><h2>Models</h2><p class="lead">Each app offers the newest model of every family. Add an older one if people need it.</p></div><button id="models-refresh" type="button" class="secondary small">Refresh</button></div><div id="models-list"><p class="muted">Loading models…</p></div><p class="note">Changes apply to everyone the next time their app loads its models. Models left off still work when named directly. Image and audio models are not shown.</p><p id="models-status" class="status" role="status"></p></section><section class="card" id="admin-devices"><div class="card-heading"><div><h2>Computers</h2><p class="lead">Registered computers and the address each was last seen from.</p></div><button id="devices-refresh" type="button" class="secondary small">Refresh</button></div><div id="devices-list"><p class="muted">Loading computers…</p></div><p class="note">The hub computer may also use a direct local connection, which is not listed. Addresses can change and are never used as an access rule.</p><p id="devices-status" class="status" role="status"></p></section>` : '';
     const nav = `<nav class="hub-nav" aria-label="Primary"><a href="#usage" aria-current="page">Usage</a><a href="/analytics">Analytics</a><a href="#setup">Recommended setup</a><a href="#accounts">Accounts</a><a href="/api">API</a>${current.isAdmin ? '<a href="#admin">Admin</a>' : ''}</nav>`;
     return shell('Multi-Account Hub', `<header class="topbar">${brand()}${nav}<div class="session"><p>Signed in as <strong>${escapeHtml(current.email)}</strong></p><button id="logout" type="button" class="secondary small">Sign out</button></div><p id="session-error" role="alert"></p></header><main>`
       + `<section class="card" id="usage" data-hub-view="usage" tabindex="-1" aria-label="Usage"><div class="card-heading"><div><h2>Usage</h2><p class="lead">Refreshes every 30 seconds.</p></div><button id="usage-refresh" type="button" class="secondary small">Refresh</button></div><div id="people-usage"></div><details class="usage-guide"><summary>Reading these numbers</summary><p>Ranks count requests in each rolling period. Ties share a place. A single prompt can trigger several requests. Each observed WebSocket turn counts once. ↑ and ↓ show bytes sent and received. Older WebSocket sessions have no recorded byte totals.</p><p>Token details shows reported input and output for successful requests over the last week. Cached tokens are included in input. Partial totals omit requests without a report. Activity history is kept for 90 days.</p><p>Provider totals weight remaining quota by plan size. ↻ marks renewal dates; — means unavailable. Burn shows quota percentage points used per 10 minutes, hour, and day, averaged over 30 minutes, one hour, and 24 hours. Partial samples are labeled. Codex credit fallback starts only after all plans in its pool are exhausted.</p></details><div id="usage-list" aria-live="polite"><p class="muted">Loading usage…</p></div></section>`
@@ -627,6 +627,19 @@ function createPortal({directory, origin, callbackOrigin = origin, callbackPath 
           if (Object.keys(input).join(',')!=='id'||!/^[a-f0-9]{64}$/.test(input.id || '')) return json(res,400,{error:'Invalid computer.'});
           devices.revoke(input.id); return json(res,200,{ok:true});
         } catch (_) {return json(res,503,{error:'Computer details are temporarily unavailable.'});}
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/portal/admin/models' && !url.search) {
+        const current = session(req);
+        if (!current || !current.isAdmin) return json(res, 403, {error: 'Administrator access is required.'});
+        if (!modelPicker) return json(res, 503, {error: 'The model lists are temporarily unavailable.'});
+        if (req.method === 'POST' && (req.headers.origin !== origin || !equals(req.headers['x-hub-csrf'], current.csrf))) return json(res, 403, {error: 'Sign in again.'});
+        try {
+          if (req.method === 'GET') return json(res, 200, await modelPicker.snapshot(current));
+          if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return json(res, 400, {error: 'Invalid request.'});
+          return json(res, 200, await modelPicker.setAdded(await readJson(req), current));
+        } catch (error) {
+          return error instanceof AdminError ? json(res, error.status, {error: error.message}) : json(res, 503, {error: 'The model lists are temporarily unavailable.'});
+        }
       }
       if ((req.method === 'GET' || req.method === 'POST') && (url.pathname === '/portal/admin' || url.pathname === '/portal/admin/access' || url.pathname === '/portal/admin/sync') && !url.search) {
         const current = session(req);

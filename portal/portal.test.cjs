@@ -48,9 +48,11 @@ test('Google identity, browser session and one-time setup are bound to each auth
   const providerConnect={async start(current){providerStarts++;return {status:'waiting',provider:'codex',account:current.name};},
     async status(){return {status:'idle'};},async submit(){return {status:'exchanging'};},async cancel(){}};
   const devices={list(){return [{name:'synthetic device'}]},revoke(){deviceRevocations++;},note(){}};
+  const modelChanges=[];
+  const modelPicker={async snapshot(){return {apps:[]};},async setAdded(input,current){modelChanges.push([input,current.name]);return {apps:[]};}};
   const activity = createActivityUsage({directory});
   const memberTokens = createMemberTokenLedger({directory});
-  const server = createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, activity, memberTokens, claudeConnect, providerConnect, devices,
+  const server = createPortal({directory, origin, workspaceDomain: 'example.org', oauth, admin, usage, activity, memberTokens, claudeConnect, providerConnect, devices, modelPicker,
     notifyDevice:event=>enrollments.push(event), now: () => clock});
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
@@ -205,6 +207,17 @@ test('Google identity, browser session and one-time setup are bound to each auth
     assert.equal((await request('POST', '/portal/claude/start', {cookie: riley.cookie, headers:{origin,'x-hub-csrf':riley.csrf}})).status, 200);
     assert.equal(claudeStarts, 1);
     const adminBody = JSON.stringify({user: 'jordan', accounts: [], version: 'a'.repeat(64)});
+    const modelBody = JSON.stringify({app: 'claude', id: 'claude-opus-5', added: true});
+    const postModel = (who, headers = {}) => request('POST', '/portal/admin/models', {cookie: who.cookie, headers: {origin, 'x-hub-csrf': who.csrf, 'content-type': 'application/json', ...headers}, body: modelBody});
+    assert.equal((await request('GET', '/portal/admin/models')).status, 403);
+    assert.equal((await request('GET', '/portal/admin/models', {cookie: jordan.cookie})).status, 403);
+    assert.equal((await postModel(jordan)).status, 403);
+    assert.equal((await postModel(riley, {origin: 'https://evil.example'})).status, 403);
+    assert.equal((await postModel(riley, {'x-hub-csrf': 'wrong'})).status, 403);
+    assert.deepEqual(modelChanges, []);
+    assert.equal((await request('GET', '/portal/admin/models', {cookie: riley.cookie})).status, 200);
+    assert.equal((await postModel(riley)).status, 200);
+    assert.deepEqual(modelChanges, [[JSON.parse(modelBody), 'riley']]);
     assert.equal((await request('POST', '/portal/admin', {cookie: riley.cookie, headers: {origin: 'https://evil.example', 'x-hub-csrf': riley.csrf, 'content-type': 'application/json'}, body: adminBody})).status, 403);
     assert.equal((await request('POST', '/portal/admin', {cookie: jordan.cookie, headers: {origin, 'x-hub-csrf': jordan.csrf, 'content-type': 'application/json'}, body: adminBody})).status, 403);
     assert.equal(adminChanges, 0);

@@ -352,7 +352,12 @@ label .provider-logo { width: 22px; height: 22px; border-radius: 6px; } label .p
 .account:has(input:disabled):hover { background: transparent; }
 .member-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .member-actions button, .device-card button { height: 32px; padding: 0 14px; font-size: 13px; }
-#admin-status { color: var(--good-ink); }
+#admin-status, #models-status { color: var(--good-ink); }
+.model-card h4 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.model-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 40px; padding: 4px 0; }
+.model-row strong { font-size: 14px; font-weight: 500; color: var(--heading); }
+.model-id { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.model-row button { flex: none; }
 
 @media (max-width: 720px) {
   .owned-card-main { grid-template-columns: 1fr; gap: 10px; }

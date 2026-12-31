@@ -7,6 +7,7 @@ const {parseEnv} = require('node:util');
 const {OAuth2Client} = require('google-auth-library');
 const {createPortal} = require('./portal-service.cjs');
 const {createAdministration} = require('./admin-service.cjs');
+const {createModelPicker} = require('./model-picker-service.cjs');
 const {createUsage} = require('./usage-service.cjs');
 const {createUsageHistory} = require('./usage-history-service.cjs');
 const {createActivityUsage} = require('./activity-usage-service.cjs');
@@ -57,6 +58,7 @@ const oauth = {
 };
 const authDir = path.join(process.env.HOME, '.cli-proxy-api');
 const admin = createAdministration({directory, authDir});
+const modelPicker = createModelPicker({directory});
 const usage = createUsage({admin, authDir, history: createUsageHistory({directory}), planSizes: hub.planSizes});
 const activity = createActivityUsage({directory});
 const memberTokens = createMemberTokenLedger({directory});
@@ -64,7 +66,7 @@ const metrics = createMetrics({directory});
 const devices = createDevices({directory});
 const providerConnect = createProviderConnect({directory,admin});
 const server = createPortal({directory, origin, sites, workspaceDomain: hub.portal.workspaceDomain,
-  oauth, admin, usage, activity, memberTokens, metrics, providerConnect, devices,
+  oauth, admin, usage, activity, memberTokens, metrics, providerConnect, devices, modelPicker,
   notifyDevice: event => enqueueDeviceEvent({directory, hubUrl: origin + '/', ...event})});
 // Under the supervisor, a replaced portal finishes its requests before it exits.
 installGracefulDrain(server, {beforeExit: () => providerConnect.close()});

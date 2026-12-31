@@ -129,7 +129,7 @@ for(const failure of ['constructor','post','messageerror','error','exit','id','m
       assert.deepEqual(w.options.env,{});
       assert.deepEqual(w.options.execArgv,[]);
       assert.equal(w.sent.length,1);
-      assert.deepEqual(Object.keys(w.sent[0]),['id','bytes']);
+      assert.deepEqual(Object.keys(w.sent[0]),['id','bytes','added']);
       assert(w.sent[0].bytes.equals(jobs[0].raw));
       assert.equal(w.sent[0].bytes.buffer.byteLength,jobs[0].raw.length);
       if(failure==='id')w.emit('message',{id:2,result:Buffer.from('stale')});

@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const {modelListKind, buildModelList, forwardModelList, CODEX_MAX_BYTES} = require('../portal/model-lists.cjs');
+const {modelListKind, buildModelList, describeModels, forwardModelList, CODEX_MAX_BYTES} = require('../portal/model-lists.cjs');
 
 const list = (kind, document) => JSON.parse(buildModelList(kind, Buffer.from(JSON.stringify(document))));
 const agy = {'user-agent': 'antigravity/cli/1.6.4 (aidev_client; host_path=t3-code/0.1.17)'};
@@ -13,6 +13,7 @@ test('apps are recognized by their own request; every other caller keeps the ful
   assert.equal(kind('/v1/models?client_version=0.180.0'), 'codex');
   assert.equal(kind('/v1/models?limit=1000', claude), 'claude');
   assert.equal(kind('/v1beta/models?pageSize=1000', agy), 'gemini');
+  assert.equal(kind('/v1/models?hub_list=1'), 'setup');
   assert.equal(kind('/v1/models'), null);
   assert.equal(kind('/v1/models', {'anthropic-version': '2023-06-01'}), null);
   assert.equal(kind('/v1beta/models'), null);
@@ -56,6 +57,41 @@ test('Antigravity gets Gemini coding models, newest first, with levels it can gr
   for (const order of [models, [...models].reverse()]) {
     assert.deepEqual(list('gemini', {models: order}).models.map(m => [m.name.slice(7), m.displayName]), expected);
   }
+});
+
+const withAdded = added => ({claude: [], codex: [], gemini: [], ...added});
+const listWith = (kind, document, added) => JSON.parse(buildModelList(kind, Buffer.from(JSON.stringify(document)), withAdded(added)));
+
+test('Codex hides older models of a family but keeps their settings, unless an administrator added them', () => {
+  const document = {models: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-sol', 'gpt-6-luna', 'grok-4.7', 'grok-4.5', 'codex-auto-review']
+    .map(slug => ({slug, visibility: slug === 'codex-auto-review' ? 'hide' : 'list', settings: slug}))};
+  const shown = result => result.models.filter(m => m.visibility === 'list').map(m => m.slug);
+  const result = listWith('codex', document, {});
+  assert.deepEqual(result.models.map(m => m.settings), document.models.map(m => m.slug));
+  assert.deepEqual(shown(result), ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-luna', 'grok-4.7']);
+  assert.deepEqual(shown(listWith('codex', document, {codex: ['gpt-6-sol']})), ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-sol', 'gpt-6-luna', 'grok-4.7']);
+});
+
+test('Gemini offers the newest of each family with all its levels, and no unnamed internal models', () => {
+  const entry = (id, displayName) => ({name: 'models/' + id, displayName});
+  const document = {models: [entry('gemini-4-neon-low', 'Gemini Neon (Low)'), entry('gemini-4-neon-high', 'Gemini Neon (High)'),
+    entry('gemini-3.5-neon-low', 'Old Neon (Low)'), entry('gemini-3.5-neon-high', 'Old Neon (High)'), entry('gemini-4-neon-sonar', 'gemini-4-neon-sonar'),
+    entry('gemini-3.8-flash-tiered', 'Gemini 3.8 Flash'), entry('gemini-3-flash', 'Gemini 3 Flash'), entry('gemini-3.1-flash-lite', 'Gemini 3.1 Flash Lite')]};
+  const ids = added => listWith('gemini', document, added).models.map(m => m.name.slice(7));
+  assert.deepEqual(ids({}), ['gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-3.8-flash-tiered', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(ids({gemini: ['gemini-3.5-neon']}).filter(id => id.includes('3.5')), ['gemini-3.5-neon-high', 'gemini-3.5-neon-low']);
+  assert.deepEqual(describeModels('gemini', document, withAdded({gemini: ['gemini-3-flash']})).map(m => [m.id, m.state]), [['gemini-4-neon', 'latest'],
+    ['gemini-4-neon-sonar', 'off'], ['gemini-3.8-flash-tiered', 'latest'], ['gemini-3.5-neon', 'off'], ['gemini-3.1-flash-lite', 'latest'], ['gemini-3-flash', 'added']]);
+});
+
+test('setup saves the same Claude and Codex models the pickers offer, and leaves other entries alone', () => {
+  const document = {data: [['claude-opus-5-6', 'anthropic'], ['claude-opus-5', 'anthropic'], ['claude-3-5-haiku-20241022', 'anthropic'], ['gpt-6.3-astra', 'openai'],
+    ['gpt-6-astra', 'openai'], ['gpt-6-chat-thinking', 'openai'], ['gpt-image-2', 'openai'], ['gemini-3-flash', 'antigravity'], ['gemini-3.8-flash', 'antigravity']]
+    .map(([id, owned_by]) => ({id, owned_by}))};
+  const ids = added => listWith('setup', document, added).data.map(m => m.id);
+  const others = ['gpt-image-2', 'gemini-3-flash', 'gemini-3.8-flash'];
+  assert.deepEqual(ids({}), ['claude-opus-5-6', 'claude-3-5-haiku-20241022', 'gpt-6.3-astra', ...others]);
+  assert.deepEqual(ids({claude: ['claude-opus-5'], codex: ['gpt-6-astra']}), ['claude-opus-5-6', 'claude-opus-5', 'claude-3-5-haiku-20241022', 'gpt-6.3-astra', 'gpt-6-astra', ...others]);
 });
 
 test('an unreadable or empty list is not replaced', () => {

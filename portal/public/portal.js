@@ -1070,6 +1070,63 @@ if(deviceList) {
   document.querySelector('#devices-refresh').addEventListener('click',refresh);refresh();
 }
 
+const modelsList = document.querySelector('#models-list');
+if (modelsList) {
+  const status = document.querySelector('#models-status');
+  const apps = {claude: ['Claude Code', 'claude'], codex: ['Codex', 'codex'], gemini: ['Gemini', 'antigravity']};
+  const element = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const row = (app, model) => {
+    const line = element('div', undefined, 'model-row'), label = element('div');
+    label.append(element('strong', model.name), element('span', model.id, 'model-id'));
+    line.append(label);
+    if (model.state === 'latest') { line.append(element('span', 'Newest', 'badge')); return line; }
+    const add = model.state === 'off';
+    const button = element('button', add ? 'Add' : 'Remove', 'secondary small'); button.type = 'button';
+    button.setAttribute('aria-label', `${add ? 'Add' : 'Remove'} ${model.name}`);
+    button.addEventListener('click', async () => {
+      status.textContent = '';
+      for (const other of modelsList.querySelectorAll('button')) other.disabled = true;
+      try {
+        showModels(await post('/portal/admin/models', {app, id: model.id, added: add}));
+        status.textContent = `${model.name} was ${add ? 'added to' : 'removed from'} ${apps[app][0]}.`;
+      } catch (error) {
+        status.textContent = error.message;
+        for (const other of modelsList.querySelectorAll('button')) other.disabled = false;
+      }
+    });
+    line.append(button);
+    return line;
+  };
+  function showModels(data) {
+    modelsList.replaceChildren(...data.apps.map(({app, models}) => {
+      const card = element('section', undefined, 'member-card model-card'), title = element('div', undefined, 'provider-title');
+      title.append(providerLogo(apps[app][1]), element('h3', apps[app][0]));
+      card.append(title);
+      if (!models) { card.append(element('p', 'This list is unavailable right now.', 'error')); return card; }
+      const offered = models.filter(model => model.state !== 'off'), off = models.filter(model => model.state === 'off');
+      card.append(element('h4', `Offered (${offered.length})`), ...offered.map(model => row(app, model)));
+      if (!offered.length) card.append(element('p', 'No models. Connect an account for this app first.', 'note'));
+      if (off.length) card.append(element('h4', `Left off (${off.length})`), ...off.map(model => row(app, model)));
+      return card;
+    }));
+  }
+  const refresh = async () => {
+    try {
+      const response = await fetch('/portal/admin/models', {credentials: 'same-origin', cache: 'no-store'});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'The model lists are unavailable.');
+      showModels(data);
+    } catch (error) { modelsList.replaceChildren(element('p', error.message, 'error')); }
+  };
+  document.querySelector('#models-refresh').addEventListener('click', () => { status.textContent = ''; refresh(); });
+  refresh();
+}
+
 const adminList = document.querySelector('#admin-list');
 const adminStatus = document.querySelector('#admin-status');
 if (adminList) {

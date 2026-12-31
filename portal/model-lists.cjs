@@ -6,9 +6,15 @@
 // proxy answers with every provider's models at once; this keeps only the ones
 // the asking app can use, newest first.
 //
+// To keep the pickers short, each app is offered the newest model of every
+// family (Opus, Sonnet, Astra, Flash, ...) plus the ones an administrator added
+// on the website. Models left off are not blocked: naming one still works.
+//
 // Apps are recognized by how they ask, never by key type: a standby hub
 // forwards members' requests under a worker key. Any other caller (setup,
 // workers' own SDKs) gets the proxy's list unchanged.
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('http');
 const {Worker, parentPort, workerData} = require('node:worker_threads');
 
@@ -31,6 +37,8 @@ function modelListKind(req) {
   const agent = String(req.headers['user-agent'] || '');
   if (url.pathname === '/v1/models') {
     if (url.searchParams.has('client_version')) return 'codex';
+    // The T3 Code setup script, which saves the models it is given.
+    if (url.searchParams.get('hub_list') === '1') return 'setup';
     return /^claude-(code|cli)\//.test(agent) ? 'claude' : null;
   }
   return url.pathname === '/v1beta/models' && /^antigravity\//i.test(agent) ? 'gemini' : null;
@@ -50,13 +58,59 @@ function newestFirst(a, b) {
   return 0;
 }
 
-function codexList(document, maxBytes = CODEX_MAX_BYTES) {
-  const models = document.models.filter(model => typeof model?.slug === 'string' && !NOT_CODING.test(model.slug) &&
-    /^(gpt-\d|o\d(-|$)|codex-|grok-)/.test(model.slug));
+// Codex's own helpers. They stay available but are never offered in a picker.
+const HELPER = /^codex-|-chat(-|$)/;
+
+// What an administrator added to each app's list, kept in the hub folder.
+const ADDED_FILE = 'model-additions.json';
+const APPS = ['claude', 'codex', 'gemini'];
+const noneAdded = () => ({claude: [], codex: [], gemini: []});
+function readAddedModels(directory, {strict = false} = {}) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(directory, ADDED_FILE), 'utf8'));
+    if (saved?.version !== 1 || APPS.some(app => !Array.isArray(saved.added?.[app]) || saved.added[app].some(id => typeof id !== 'string'))) {
+      throw new Error('Invalid model additions');
+    }
+    return Object.fromEntries(APPS.map(app => [app, saved.added[app]]));
+  } catch (error) {
+    // The lists must keep working without this file; saving over a damaged one must not.
+    if (strict && error.code !== 'ENOENT') throw error;
+    return noneAdded();
+  }
+}
+
+// claude-opus-5-6 and claude-opus-4-20250514 -> claude-opus; gemini-3.8-flash-tiered -> gemini-flash.
+function modelFamily(id) {
+  const [maker, ...parts] = id.split('-');
+  return [maker.replace(/\d+$/, ''), ...parts.filter(part => part !== 'tiered' && !/^\d+(\.\d+)*$/.test(part))].join('-');
+}
+
+// Marks every entry ({key, name, date, internal}) as latest, added or off.
+function markEntries(entries, added) {
+  const latest = new Map();
+  for (const entry of entries) {
+    if (entry.internal) continue;
+    const family = modelFamily(entry.key), shown = latest.get(family);
+    if (!shown || (newestFirst(entry.key, shown.key) || String(shown.date || '').localeCompare(String(entry.date || ''))) < 0) latest.set(family, entry);
+  }
+  return entries.map(entry => ({...entry, state: latest.get(modelFamily(entry.key)) === entry ? 'latest' : added.includes(entry.key) ? 'added' : 'off'}));
+}
+const offKeys = entries => new Set(entries.filter(entry => entry.state === 'off').map(entry => entry.key));
+
+const codexModels = document => document.models.filter(model => typeof model?.slug === 'string' && !NOT_CODING.test(model.slug) &&
+  /^(gpt-\d|o\d(-|$)|codex-|grok-)/.test(model.slug));
+const codexEntries = document => codexModels(document).filter(model => model.visibility !== 'hide' && !HELPER.test(model.slug))
+  .map(model => ({key: model.slug, name: model.display_name || model.slug}));
+
+function codexList(document, added, maxBytes = CODEX_MAX_BYTES) {
+  // Codex also reads each model's settings from this list, so the ones left off
+  // stay in it with Codex's own "hide" mark and existing sessions keep working.
+  const off = offKeys(markEntries(codexEntries(document), added.codex));
+  const models = codexModels(document).map(model => off.has(model.slug) ? {...model, visibility: 'hide'} : model);
   const priority = model => Number.isFinite(model.priority) ? model.priority : Number.MAX_SAFE_INTEGER;
-  // Oldest OpenAI models last; Codex's own helpers and Grok are never dropped.
+  // Models left off, then the oldest OpenAI models, are last; Codex's own helpers and Grok are never dropped.
   const droppable = models.filter(model => /^(gpt-|o\d)/.test(model.slug))
-    .sort((a, b) => newestFirst(a.slug, b.slug) || priority(a) - priority(b));
+    .sort((a, b) => off.has(a.slug) - off.has(b.slug) || newestFirst(a.slug, b.slug) || priority(a) - priority(b));
   const sizes = new Map(models.map(model => [model, Buffer.byteLength(JSON.stringify(model)) + 1]));
   let total = Buffer.byteLength(JSON.stringify({...document, models: []}));
   for (const size of sizes.values()) total += size;
@@ -68,25 +122,19 @@ function codexList(document, maxBytes = CODEX_MAX_BYTES) {
   return {...document, models: models.filter(model => sizes.has(model))};
 }
 
-// claude-opus-5-6 and claude-3-5-haiku-20241022 -> opus, haiku.
-const claudeFamily = id => id.split('-').slice(1).filter(part => !/^\d+$/.test(part)).join('-');
+const claudeModels = document => document.data.filter(model => typeof model?.id === 'string' &&
+  model.id.startsWith('claude-') && !model.id.startsWith(CLOAKED))
+  .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+const claudeEntries = document => claudeModels(document).map(model => ({key: model.id, name: model.display_name || model.id, date: model.created_at}));
 
-// Only the newest model of each family is listed. Older ones are not blocked:
-// a session or setting that names one still works.
-function claudeList(document) {
-  const models = document.data.filter(model => typeof model?.id === 'string' &&
-    model.id.startsWith('claude-') && !model.id.startsWith(CLOAKED));
-  const newestDate = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''));
-  const latest = new Map();
-  for (const model of models) {
-    const family = claudeFamily(model.id), shown = latest.get(family);
-    if (!shown || (newestFirst(model.id, shown.id) || newestDate(model, shown)) < 0) latest.set(family, model);
-  }
-  const data = [...latest.values()].sort(newestDate);
+function claudeList(document, added) {
+  const off = offKeys(markEntries(claudeEntries(document), added.claude));
+  const data = claudeModels(document).filter(model => !off.has(model.id));
   return {...document, data, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null};
 }
 
-function geminiList(document) {
+// One entry per model; `list` holds its thinking levels, or just itself.
+function geminiEntries(document) {
   const id = model => model.name.replace(/^models\//, '');
   const models = document.models.filter(model => typeof model?.name === 'string' &&
     /^gemini-[A-Za-z0-9._-]{1,120}$/.test(id(model)) && !NOT_CODING.test(id(model)) && !/orchestrator/.test(id(model)));
@@ -119,22 +167,48 @@ function geminiList(document) {
     const order = shown ? newestFirst(id(shown), id(model)) : 1;
     if (order > 0 || (order === 0 && id(model).length < id(shown).length)) names.set(name, model);
   }
-  const entries = [...[...grouped].map(([family, list]) => ({key: family, list})), ...[...names.values()].map(model => ({key: id(model), list: [model]}))];
+  const entries = [...[...grouped].map(([family, list]) => ({key: family, name: list[0].displayName.replace(/ \([^()]*\)$/, ''), list})), ...[...names.values()].map(model => ({key: id(model), name: model.displayName || id(model),
+    // Google gives models meant for people a readable name.
+    internal: model.displayName === id(model), list: [model]}))];
   // The CLI starts on the first model, and the proxy's order is random.
   entries.sort((x, y) => newestFirst(x.key, y.key) || x.key.localeCompare(y.key));
+  return entries;
+}
+
+function geminiList(document, added) {
+  const entries = markEntries(geminiEntries(document), added.gemini).filter(entry => entry.state !== 'off');
   return {...document, models: entries.flatMap(entry => entry.list)};
 }
 
-const LISTS = {codex: [codexList, 'models'], claude: [claudeList, 'data'], gemini: [geminiList, 'models']};
+// The proxy's plain list without the Claude and Codex models left off. Gemini
+// models stay: the Antigravity CLI gets its own list from the hub.
+function setupList(document, added) {
+  const owned = (owner, pattern) => document.data.filter(model => model?.owned_by === owner && typeof model.id === 'string' && pattern.test(model.id));
+  const claude = markEntries(owned('anthropic', /^claude-/).map(model => ({key: model.id, date: model.created})), added.claude);
+  const codex = markEntries([...owned('openai', /^(gpt-\d|o\d(-|$))/), ...owned('xai', /^grok-/)]
+    .filter(model => !NOT_CODING.test(model.id) && !HELPER.test(model.id)).map(model => ({key: model.id})), added.codex);
+  const off = new Set([...offKeys(claude), ...offKeys(codex)]);
+  return {...document, data: document.data.filter(model => !off.has(model?.id) && !(model?.owned_by === 'openai' && HELPER.test(model.id)))};
+}
+
+const LISTS = {codex: [codexList, 'models'], claude: [claudeList, 'data'], gemini: [geminiList, 'models'], setup: [setupList, 'data']};
+const ENTRIES = {codex: [codexEntries, 'models'], claude: [claudeEntries, 'data'], gemini: [geminiEntries, 'models']};
+
+// For the website: every model an app could offer, newest first, and whether it does.
+function describeModels(app, document, added = noneAdded()) {
+  const [read, field] = ENTRIES[app];
+  if (!Array.isArray(document?.[field])) throw new Error('Unexpected model list');
+  return markEntries(read(document), added[app]).sort((a, b) => newestFirst(a.key, b.key)).map(({key, name, state}) => ({id: key, name, state}));
+}
 
 // The list as JSON text, or null when the reply is not one we understand or
 // holds nothing for this app. The caller then passes the original through.
-function buildModelList(kind, body) {
+function buildModelList(kind, body, added = noneAdded()) {
   try {
     const [build, field] = LISTS[kind];
     const document = JSON.parse(body.toString('utf8'));
     if (!Array.isArray(document?.[field])) return null;
-    const list = build(document);
+    const list = build(document, added);
     return list[field].length ? JSON.stringify(list) : null;
   } catch (_) { return null; }
 }
@@ -144,8 +218,8 @@ function buildModelList(kind, body) {
 // reply so the original synchronous path can recover a failed transform.
 const TASK = 'hub-codex-catalog-v1';
 if (parentPort && workerData === TASK) {
-  parentPort.on('message', ({id, bytes}) => {
-    const list = buildModelList('codex', Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  parentPort.on('message', ({id, bytes, added}) => {
+    const list = buildModelList('codex', Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), added);
     if (list === null) return parentPort.postMessage({id, result: null});
     // A dedicated backing array avoids transferring a pooled Buffer.
     const result = Buffer.allocUnsafeSlow(Buffer.byteLength(list));
@@ -164,7 +238,7 @@ function catalogStatus() {
 function fallback(job) {
   if (!job.send) return;
   stats.fallbacks++;
-  job.send(buildModelList('codex', job.bytes));
+  job.send(buildModelList('codex', job.bytes, job.added));
 }
 function disableWorker() {
   if (disabled) return;
@@ -185,7 +259,7 @@ function disableWorker() {
 }
 function startJob() {
   if (!queue.length || disabled) return;
-  const {id, bytes} = queue[0];
+  const {id, bytes, added} = queue[0];
   try {
     if (!worker) {
       worker = new Worker(__filename, {workerData: TASK, env: {}, execArgv: [],
@@ -198,7 +272,7 @@ function startJob() {
     }
     // The only job the worker has seen is queue[0]. Keep later jobs here
     // until their turn so a disconnected client can leave the queue.
-    worker.postMessage({id, bytes});
+    worker.postMessage({id, bytes, added});
   } catch (_) { disableWorker(); }
 }
 function finishJob(message) {
@@ -215,13 +289,13 @@ function finishJob(message) {
   startJob();
   job.send?.(result === null ? null : Buffer.from(result.buffer, result.byteOffset, result.byteLength));
 }
-function offload(bytes, send) {
+function offload(bytes, added, send) {
   if (disabled || bytes.length < 256 * 1024 || bytes.length !== bytes.buffer.byteLength) return false;
   if (queue.length >= 8 || held + bytes.length > 24 * 1024 * 1024) {
     stats.overflow++;
     return false;
   }
-  const job = {id: ++sequence, bytes, send, timer: setTimeout(disableWorker, 2000)};
+  const job = {id: ++sequence, bytes, added, send, timer: setTimeout(disableWorker, 2000)};
   job.timer.unref();
   held += bytes.length;
   queue.push(job);
@@ -239,7 +313,7 @@ function offload(bytes, send) {
   };
 }
 
-function forwardModelList(kind, res, options) {
+function forwardModelList(kind, res, options, added = noneAdded()) {
   let cancel;
   const headers = {...options.headers};
   // A plain, complete reply is needed to read it.
@@ -273,8 +347,8 @@ function forwardModelList(kind, res, options) {
         res.writeHead(reply.statusCode || 502, replyHeaders);
         res.end(body);
       };
-      if (kind === 'codex' && reply.statusCode === 200) cancel = offload(original, send);
-      if (!cancel) send(reply.statusCode === 200 ? buildModelList(kind, original) : null);
+      if (kind === 'codex' && reply.statusCode === 200) cancel = offload(original, added, send);
+      if (!cancel) send(reply.statusCode === 200 ? buildModelList(kind, original, added) : null);
     });
   });
   upstream.on('error', fail);
@@ -282,4 +356,4 @@ function forwardModelList(kind, res, options) {
   upstream.end();
 }
 
-module.exports = {modelListKind, buildModelList, forwardModelList, CODEX_MAX_BYTES, catalogStatus};
+module.exports = {APPS, ADDED_FILE, readAddedModels, describeModels, modelListKind, buildModelList, forwardModelList, CODEX_MAX_BYTES, catalogStatus};

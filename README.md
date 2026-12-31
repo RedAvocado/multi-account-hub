@@ -599,8 +599,14 @@ that app can use, newest first:
 | App | How it asks | Turned on by |
 | --- | --- | --- |
 | Codex | `GET /v1/models?client_version=...` | On by default in recent versions. |
-| Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. Only the newest model of each family (Fable, Opus, Sonnet, Haiku) is listed; older ones still work by ID. |
+| Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. |
 | Antigravity | `GET /v1beta/models` | `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`, set by setup. Levels of one model are grouped into its Thinking Level option. |
+
+Each app is offered the newest model of every family, such as Opus, Astra or
+Flash. Under **Models** on the website's Admin page, an administrator sees what
+is left off and can add it back for everyone. The choices are kept in
+`model-additions.json` on that hub. Models left off are not blocked: they still
+work when named directly, and Codex keeps their settings for open sessions.
 
 Codex silently ignores a list over 1 MiB, so the oldest GPT models are left out
 once the list passes 950,000 bytes. Computers connected before December 24,
