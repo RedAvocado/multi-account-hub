@@ -68,10 +68,21 @@ function codexList(document, maxBytes = CODEX_MAX_BYTES) {
   return {...document, models: models.filter(model => sizes.has(model))};
 }
 
+// claude-opus-5-6 and claude-3-5-haiku-20241022 -> opus, haiku.
+const claudeFamily = id => id.split('-').slice(1).filter(part => !/^\d+$/.test(part)).join('-');
+
+// Only the newest model of each family is listed. Older ones are not blocked:
+// a session or setting that names one still works.
 function claudeList(document) {
-  const data = document.data.filter(model => typeof model?.id === 'string' &&
+  const models = document.data.filter(model => typeof model?.id === 'string' &&
     model.id.startsWith('claude-') && !model.id.startsWith(CLOAKED));
-  data.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const newestDate = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''));
+  const latest = new Map();
+  for (const model of models) {
+    const family = claudeFamily(model.id), shown = latest.get(family);
+    if (!shown || (newestFirst(model.id, shown.id) || newestDate(model, shown)) < 0) latest.set(family, model);
+  }
+  const data = [...latest.values()].sort(newestDate);
   return {...document, data, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null};
 }
 

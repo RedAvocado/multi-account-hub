@@ -359,6 +359,27 @@ function withRoutingArgs(current = '', baseUrl, codexHome) {
   return [current, suffix].filter(Boolean).join(' ');
 }
 
+// The newest Claude model of each family (opus, sonnet, ...), matching the list
+// the hub gives Claude Code (portal/model-lists.cjs). Eight-digit release dates
+// are not versions: claude-opus-4-20250514 is Opus 4.
+function latestClaude(ids) {
+  const parse = id => {
+    const parts = id.split('-').slice(1), numeric = part => /^\d+$/.test(part);
+    return {id, family: parts.filter(part => !numeric(part)).join('-'), version: parts.filter(part => numeric(part) && part.length < 4).map(Number)};
+  };
+  const newer = (a, b) => {
+    for (let i = 0; i < Math.max(a.version.length, b.version.length); i++) {
+      if ((a.version[i] ?? 0) !== (b.version[i] ?? 0)) return (a.version[i] ?? 0) > (b.version[i] ?? 0);
+    }
+    return a.id > b.id;
+  };
+  const latest = new Map();
+  for (const model of [...ids].map(parse)) {
+    if (!latest.has(model.family) || newer(model, latest.get(model.family))) latest.set(model.family, model);
+  }
+  return new Set([...latest.values()].map(model => model.id));
+}
+
 function codingModels(document) {
   if (!Array.isArray(document?.data) || document.data.length > 2000) throw new SetupError('Invalid hub model catalog.');
   const models = {codex: new Set(), gemini: new Set(), claudeAgent: new Set()};
@@ -380,6 +401,7 @@ function codingModels(document) {
       if (model.owned_by === 'xai' && id.startsWith('grok-')) models.codex.add(id);
     }
   }
+  models.claudeAgent = latestClaude(models.claudeAgent);
   if (!models.codex.size && !models.gemini.size && !models.claudeAgent.size) throw new SetupError('The hub advertised no coding models. Check account access and rerun setup.');
   return Object.fromEntries(Object.entries(models).map(([driver, ids]) => [driver, [...ids].sort()]));
 }

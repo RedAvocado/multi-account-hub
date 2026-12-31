@@ -599,7 +599,7 @@ that app can use, newest first:
 | App | How it asks | Turned on by |
 | --- | --- | --- |
 | Codex | `GET /v1/models?client_version=...` | On by default in recent versions. |
-| Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. |
+| Claude Code | `GET /v1/models?limit=1000` | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, set by setup. A new model shows from the second start. Only the newest model of each family (Fable, Opus, Sonnet, Haiku) is listed; older ones still work by ID. |
 | Antigravity | `GET /v1beta/models` | `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`, set by setup. Levels of one model are grouped into its Thinking Level option. |
 
 Codex silently ignores a list over 1 MiB, so the oldest GPT models are left out

@@ -31,13 +31,15 @@ test('Codex gets GPT and Grok models only, and the oldest GPT models go first wh
   assert.deepEqual(JSON.parse(text).models.map(m => m.slug), ['gpt-5.6-sol', 'gpt-6-astra', 'gpt-7-nova', 'codex-auto-review']);
 });
 
-test('Claude gets real Claude models, newest first', () => {
+test('Claude gets the newest real Claude model of each family, newest first', () => {
   const result = list('claude', {has_more: false, first_id: 'a', last_id: 'b', data: [
     {id: 'claude-opus-4-20250514', created_at: '2025-05-14T00:00:00Z'}, {id: 'claude-fable-5-dd-artsa-3.6-tpg', created_at: '2026-12-20T00:00:00Z'},
+    {id: 'claude-3-5-haiku-20241022', created_at: '2024-10-22T00:00:00Z'}, {id: 'claude-haiku-4-5-20251001', created_at: '2025-10-01T00:00:00Z'},
+    {id: 'claude-opus-5', created_at: '2026-07-01T00:00:00Z'},
     {id: 'claude-fable-5', created_at: '2026-06-01T00:00:00Z'}, {id: 'claude-opus-5-6', created_at: '2026-12-20T00:00:00Z'}]});
-  assert.deepEqual(result.data.map(m => m.id), ['claude-opus-5-6', 'claude-fable-5', 'claude-opus-4-20250514']);
+  assert.deepEqual(result.data.map(m => m.id), ['claude-opus-5-6', 'claude-fable-5', 'claude-haiku-4-5-20251001']);
   assert.equal(result.first_id, 'claude-opus-5-6');
-  assert.equal(result.last_id, 'claude-opus-4-20250514');
+  assert.equal(result.last_id, 'claude-haiku-4-5-20251001');
 });
 
 test('Antigravity gets Gemini coding models, newest first, with levels it can group into a selector', () => {

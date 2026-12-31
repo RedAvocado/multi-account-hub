@@ -24,6 +24,8 @@ test('catalog selects both coding families dynamically and excludes image/audio/
     model('claude-sonnet-4-6', 'antigravity'), model('gpt-oss-120b-medium', 'antigravity'), model('grok-4.7', 'xai'),
     model('grok-imagine-video', 'xai'), model('grok-4.7', 'other')]}),
     {codex: ['grok-4.7'], gemini: ['gemini-3.8-flash-high'], claudeAgent: []});
+  assert.deepEqual(codingModels({data: ['claude-3-5-haiku-20241022', 'claude-haiku-4-5-20251001', 'claude-opus-4-20250514', 'claude-opus-5-6',
+    'claude-opus-5', 'claude-opus-4-8'].map(id => model(id, 'anthropic'))}).claudeAgent, ['claude-haiku-4-5-20251001', 'claude-opus-5-6']);
   assert.throws(() => codingModels({data: []}), /no coding models/);
   assert.throws(() => codingModels({data: [model('bad\nmodel')]}), /Invalid model ID/);
   assert.throws(() => codingModels({}), /Invalid hub model catalog/);
