@@ -489,14 +489,16 @@ function disableNativeUsage() {
 // The native scanner fills a private buffer only when returning a terminal
 // tag. Copy the numbers before any callback, then invalidate the result. A
 // missing report (zeroes) differs from a request for JS parsing (UINT32_MAX).
-function takeNativeUsage(out) {
+function takeNativeUsage(out, type, bytes) {
   try {
     const totalTokens = out.readUInt32LE(12);
     out.writeUInt32LE(0xfffffffe, 12);
     if (totalTokens === 0xffffffff) return undefined;
     const inputTokens = out.readUInt32LE(0), outputTokens = out.readUInt32LE(4), cachedTokens = out.readUInt32LE(8);
     if (totalTokens <= 1e9 && inputTokens + outputTokens === totalTokens && cachedTokens <= inputTokens) {
-      if (!totalTokens) return null;
+      // The native zero sentinel combines absent and rejected usage. Revisit
+      // only small missed completions that can carry a proxy prewarm.
+      if (!totalTokens) return type === 'response.completed' && bytes <= 4096 ? undefined : null;
       scanStatus.wsUsageHits++;
       return {inputTokens, outputTokens, cachedTokens, totalTokens};
     }
@@ -551,7 +553,18 @@ function terminalUsage(type, body, bytes, compressed) {
     if (raw.length !== bytes) return null;
     const event = JSON.parse(raw.toString('utf8'));
     if (event?.type !== type) return null;
-    return normalizeUsage('codex', event.response?.usage);
+    const r = event.response, u = r?.usage;
+    const usage = normalizeUsage('codex', u);
+    if (usage || u == null) return usage;
+    // CLIProxyAPI's syntheticResponsesWebsocketPrewarmPayloads acknowledges
+    // generate:false locally. Match its reserved response ID and empty result.
+    if (type === 'response.completed' && event.sequence_number === 1 &&
+        typeof r.id === 'string' && /^resp_prewarm_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(r.id) &&
+        r.object === 'response' && r.status === 'completed' && r.background === false && r.error === null &&
+        Array.isArray(r.output) && !r.output.length && u.input_tokens === 0 &&
+        u.output_tokens === 0 && u.total_tokens === 0 && u.input_tokens_details?.cached_tokens === 0 &&
+        u.output_tokens_details?.reasoning_tokens === 0) return 'prewarm';
+    return 'wsInvalid';
   } catch (_) { return null; } // Bad usage must never swallow a turn completion.
 }
 
@@ -578,7 +591,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
   function emitSingle(type, bytes, buf, start, end, compressed) {
     let usage = null;
     if (collectUsage && WS_TERMINAL_OK.has(type)) {
-      usage = usageOut && nativeUsage ? takeNativeUsage(usageOut) : undefined;
+      usage = usageOut && nativeUsage ? takeNativeUsage(usageOut, type, bytes) : undefined;
       if (usage === undefined) {
         if (usageOut) scanStatus.wsUsageFallbacks++;
         usage = terminalUsage(type, buf.subarray(start, end), bytes, compressed);
@@ -596,7 +609,7 @@ function createWsFrameParser({onMessage, fieldsToInspect = ['type', 'model']}, d
       try {
         const result = nativeUsage.event(body, 0, msgBytes, usageOut, false);
         if (result === (256 + SINGLE_EVENTS.indexOf(type)) * 2 ** 20 + msgBytes) {
-          const usage = takeNativeUsage(usageOut);
+          const usage = takeNativeUsage(usageOut, type, msgBytes);
           if (usage !== undefined) return usage;
         } else if (result !== null) disableNativeUsage();
       } catch (_) { disableNativeUsage(); }
@@ -867,6 +880,7 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd, c
   const clientParser = createWsFrameParser({
     onMessage({fields, bytes}) {
       if (fields.model) lastModel = sanitizeModel(fields.model) || lastModel;
+      if (collectUsage && activeTurn && fields.type === 'response.interrupt') activeTurn.interruptRequested = true;
       if (fields.type !== 'response.create') return;
       if (activeTurn) {
         try { onTurnEnd?.({...activeTurn, statusCode: 499, rateLimited: false, aborted: true}); } catch (_) {}
@@ -888,14 +902,24 @@ function createWsResponsesInspector({onTurnStart, onTurnFirstToken, onTurnEnd, c
       activeTurn.responseBytes += bytes;
       const type = fields.type;
       if (!type) return;
-      if (!activeTurn.sawFirstToken && !WS_HANDSHAKE_EVENTS.has(type)) {
+      const first = !activeTurn.sawFirstToken;
+      if (first && !WS_HANDSHAKE_EVENTS.has(type)) {
         activeTurn.sawFirstToken = true;
         try { onTurnFirstToken?.(activeTurn); } catch (_) {}
       }
       if (WS_TERMINAL_OK.has(type)) {
         const finished = activeTurn;
         activeTurn = null;
-        if (collectUsage) finished.usage = usage || null;
+        if (collectUsage) {
+          finished.usage = typeof usage === 'object' ? usage : null;
+          if (first && usage === 'prewarm') finished.prewarm = true;
+          else if (!finished.usage) {
+            if (bytes >= DECODED_OVERSIZE) finished.usageReason = 'wsOversize';
+            else if (type === 'response.incomplete') {
+              finished.usageReason = finished.interruptRequested ? 'wsIncompleteAfterInterrupt' : 'wsIncomplete';
+            } else finished.usageReason = usage === 'wsInvalid' ? usage : 'wsUnavailable';
+          }
+        }
         try { onTurnEnd?.({...finished, statusCode: 200, rateLimited: false, aborted: false}); } catch (_) {}
       } else if (WS_TERMINAL_ERR.has(type)) {
         const finished = activeTurn;

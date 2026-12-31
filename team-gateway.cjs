@@ -431,13 +431,13 @@ const server = http.createServer((req, res) => {
         const meta = inferRequestMeta(req.url, body.model);
         if (memberId && stats.statusCode >= 200 && stats.statusCode < 300 && !stats.failure) {
           const ended = Date.now();
-          const done = usage => {
-            try { accounting.recordTokens(memberId, usage, ended); } catch (_) {}
+          const done = (usage, reason) => {
+            try { accounting.recordTokens(memberId, usage, ended, reason); } catch (_) {}
           };
           try {
             if (memberResponse) memberResponse.finish(meta.provider, done);
-            else done(null);
-          } catch (_) { done(null); }
+            else done(null, stats.responseBytes ? 'httpDecode' : 'httpEmpty');
+          } catch (_) { done(null, 'httpDecode'); }
         } else memberResponse?.discard();
         let errorReason = null;
         try { errorReason = errorCapture ? errorCapture.result(stats.statusCode, resHeaders) : null; } catch (_) {}

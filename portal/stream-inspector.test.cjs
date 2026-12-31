@@ -229,6 +229,7 @@ test('WebSocket usage cap skips large plain reports without losing bytes or the 
     ws.feedClient(create);
     for (let i = 0; i < wire.length; i += 997) ws.feedServer(wire.subarray(i, i + 997));
     assert.equal(ends.at(-1).responseBytes, bytes);
+    assert.equal(ends.at(-1).usageReason, bytes === 524289 ? 'wsOversize' : undefined);
     assert.deepEqual(ends.at(-1).usage, bytes === 524289 ? null : expected);
   }
   const normal = createWsResponsesInspector({onTurnEnd: turn => ends.push(turn)});
@@ -356,4 +357,58 @@ if (inspectorStatus().wsUsageLoaded) test('usage addon faults fall back on the o
     addon.wsEventUsage = event;
     require.cache[source] = previous;
   }
+});
+
+test('only the proxy synthetic prewarm is excluded, including compressed and split frames', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const zero = {input_tokens: 0, input_tokens_details: {cached_tokens: 0},
+    output_tokens: 0, output_tokens_details: {reasoning_tokens: 0}, total_tokens: 0};
+  const response = {id: 'resp_prewarm_6a2f8bd0-d3df-45c2-8c67-f22cc4ddaf36', object: 'response',
+    status: 'completed', background: false, error: null, output: [], usage: zero};
+  const begin = encodeWsFrame(compressed(JSON.stringify({type: 'response.create', model: 'gpt-test', generate: false})),
+    {masked: true, rsv1: true});
+  for (const zip of [true, false]) {
+    for (const split of [false, true]) {
+      for (const change of [{}, {id: 'resp_real'}, {output: [{}]}, {usage: undefined}, {usage: report}]) {
+        ws.feedClient(begin);
+        const body = JSON.stringify({type: 'response.completed', sequence_number: 1, response: {...response, ...change}});
+        const wire = encodeWsFrame(zip ? compressed(body) : body, {rsv1: zip});
+        const original = Buffer.from(wire);
+        if (split) {
+          ws.feedServer(wire.subarray(0, 9));
+          ws.feedServer(wire.subarray(9));
+        } else ws.feedServer(wire);
+        assert.deepEqual(wire, original);
+        const turn = ends.at(-1);
+        assert.equal(turn.statusCode, 200);
+        assert.equal(turn.responseBytes, body.length);
+        assert.equal(!!turn.prewarm, !Object.keys(change).length);
+        assert.deepEqual(turn.usage, change.usage === report ? expected : null);
+        assert(!JSON.stringify(turn).includes(response.id));
+      }
+    }
+  }
+  assert.equal(ends.length, 20);
+  ws.feedClient(create);
+  ws.feedServer(encodeWsFrame('{"type":"response.output_text.delta","delta":"x"}'));
+  ws.feedServer(encodeWsFrame(JSON.stringify({type: 'response.completed', sequence_number: 1, response})));
+  assert.equal(ends.at(-1).prewarm, undefined);
+  assert.equal(ends.at(-1).usageReason, 'wsUnavailable');
+});
+
+test('missing usage distinguishes an interrupt from other incomplete turns and resets between creates', () => {
+  const ends = [];
+  const ws = createWsResponsesInspector({collectUsage: true, onTurnEnd: turn => ends.push(turn)});
+  const interrupt = encodeWsFrame(compressed('{"type":"response.interrupt","response_id":"private"}'),
+    {masked: true, rsv1: true});
+  for (const [requested, usage] of [[true, null], [false, null], [true, report]]) {
+    ws.feedClient(create);
+    if (requested) ws.feedClient(interrupt);
+    const body = JSON.stringify({type: 'response.incomplete', response: {usage}});
+    ws.feedServer(encodeWsFrame(compressed(body), {rsv1: true}));
+  }
+  assert.deepEqual(ends.map(t => t.usageReason), ['wsIncompleteAfterInterrupt', 'wsIncomplete', undefined]);
+  assert.deepEqual(ends.map(t => t.usage), [null, null, expected]);
+  assert(!JSON.stringify(ends).includes('private'));
 });

@@ -101,6 +101,7 @@ function createMemberUsageInspector(headers = {}) {
   let line = accumulator(MAX_BYTES + 6), body = accumulator(MAX_BYTES);
   let hasData = false, oversized = false, skipLF = false, fragment = false, endedObject = false;
   let start = null, latest = null, asClaude = null;
+  let reason = 'httpAbsent';
 
   function observe(event) {
     if (!isObject(event)) return;
@@ -115,20 +116,24 @@ function createMemberUsageInspector(headers = {}) {
       case 'message_delta': {
         const u = event.usage;
         if (!isObject(u)) return;
+        reason = 'httpInvalid';
         latest = asClaude = claudeUsage(u, start);
         break;
       }
       case 'response.completed':
       case 'response.incomplete':
       case 'response.done':
+        reason = event.response?.usage == null ? 'httpAbsent' : 'httpInvalid';
         latest = asClaude = normalizeUsage('codex', event.response?.usage);
         break;
       case undefined:
       case 'message':
       case 'response':
         if (isObject(event.usageMetadata)) {
+          reason = 'httpInvalid';
           latest = asClaude = normalizeUsage('antigravity', event.usageMetadata);
         } else if (isObject(event.usage)) {
+          reason = 'httpInvalid';
           latest = normalizeUsage('codex', event.usage);
           asClaude = event.object === 'response' || event.type === 'response'
             ? latest : normalizeUsage('claude', event.usage);
@@ -139,19 +144,21 @@ function createMemberUsageInspector(headers = {}) {
 
   function parse(buf) {
     // Most streaming deltas contain neither key. Skip decoding them entirely.
-    if (!buf || buf.length > MAX_BYTES || (!buf.includes(USAGE) && !buf.includes(METADATA))) return;
+    if (!buf || buf.length > MAX_BYTES) { reason = 'httpOversize'; return; }
+    if (!buf.includes(USAGE) && !buf.includes(METADATA)) return;
     try {
       const value = JSON.parse(buf.toString('utf8'));
       // Gemini's streamGenerateContent can also return a JSON array.
       if (Array.isArray(value)) {
         for (const part of value) if (isObject(part?.usageMetadata)) observe(part);
       } else observe(value);
-    } catch (_) { /* A malformed or partial report is unavailable. */ }
+    } catch (_) { reason = 'httpInvalid'; }
   }
 
   function dispatch() {
     const buf = body.take();
-    if (!oversized && hasData) parse(buf);
+    if (oversized) reason = 'httpOversize';
+    else if (hasData) parse(buf);
     hasData = oversized = endedObject = false;
   }
 
@@ -213,7 +220,7 @@ function createMemberUsageInspector(headers = {}) {
     return provider === 'claude' ? asClaude : latest;
   }
 
-  return {feed, result};
+  return {feed, result, missingReason: () => reason};
 }
 
 module.exports = {normalizeUsage, createMemberUsageInspector, accumulator};

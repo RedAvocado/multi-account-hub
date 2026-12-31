@@ -40,6 +40,13 @@ GZIP_USAGE = {'input_tokens': 77, 'output_tokens': 10, 'total_tokens': 87,
 WS_REQUESTS = [encode({'type': 'response.create', 'model': 'gpt-5.4', 'input': 'test-' + str(i)})
                for i in range(4)]
 WS_RESULTS = [completed(WS_USAGE)] * 3 + [completed(None)]
+# The proxy synthesizes this acknowledgment locally, before the first real turn.
+WS_REQUESTS.append(encode({'type': 'response.create', 'model': 'gpt-5.4', 'generate': False}))
+WS_RESULTS.append(encode({'type': 'response.completed', 'sequence_number': 1, 'response': {
+    'id': 'resp_prewarm_6a2f8bd0-d3df-45c2-8c67-f22cc4ddaf36', 'object': 'response',
+    'status': 'completed', 'background': False, 'error': None, 'output': [],
+    'usage': {'input_tokens': 0, 'input_tokens_details': {'cached_tokens': 0},
+              'output_tokens': 0, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 0}}}))
 HTTP_REQUESTS = [encode({'model': 'gpt-5.4', 'stream': True, 'input': 'http-' + str(i)}) for i in range(3)]
 SSE_RESULTS = [b'event: response.completed\ndata: ' + completed(usage) + b'\n\n'
                for usage in (HTTP_USAGE, None, GZIP_USAGE)]
@@ -66,7 +73,7 @@ class Provider(BaseHTTPRequestHandler):
         self.close_connection = True
         self.connection.settimeout(5)
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        turns = {'Bearer ' + KEYS[0]: range(3), 'Bearer ' + KEYS[2]: [3]}
+        turns = {'Bearer ' + KEYS[0]: range(3), 'Bearer ' + KEYS[2]: [4, 3]}
         assert self.headers['Authorization'] in turns
         for i in turns[self.headers['Authorization']]:
             header = self.rfile.read(2)
@@ -154,7 +161,7 @@ def exercise(backend, env):
             else:
                 raise RuntimeError('gateway did not start')
             websocket(port, KEYS[0], range(3))
-            websocket(port, KEYS[2], [3])
+            websocket(port, KEYS[2], [4, 3])
             sse(port, 2)
             sse(port, 1)
             time.sleep(.25)  # Async gzip observation can finish after the client gets its last byte.
@@ -185,12 +192,12 @@ def verify(directory, env):
     assert rows == [
         [3, sum(map(len, WS_REQUESTS[:3])), sum(map(len, WS_RESULTS[:3])), 300, 15, 60, 315, 3, 3],
         [3, sum(map(len, HTTP_REQUESTS)), sum(map(len, SSE_RESULTS)), 118, 18, 39, 136, 2, 3],
-        [1, len(WS_REQUESTS[3]), len(WS_RESULTS[3]), 0, 0, 0, 0, 0, 1],
+        [2, sum(map(len, WS_REQUESTS[3:])), sum(map(len, WS_RESULTS[3:])), 0, 0, 0, 0, 0, 1],
     ], rows
     for file in ('member-usage.json', 'member-tokens.json'):
         raw = (directory / file).read_bytes()
         assert not any(s.encode() in raw for s in KEYS + MEMBERS + [DEVICE, '@example.org', 'test-', 'http-'])
-    print('PASS: 3 members, 4 WebSocket turns, 3 HTTP streams (1 gzip), 5 usage samples, 451 tokens')
+    print('PASS: 3 members, 1 prewarm, 4 WebSocket turns, 3 HTTP streams (1 gzip), 5 usage samples, 451 tokens')
 
 
 def main():

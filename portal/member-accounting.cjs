@@ -61,6 +61,11 @@ function runWriter(port, directory) {
 function createMemberAccounting({directory, activity, memberTokens, background = true}) {
   const counters = {attempted: 0, sent: 0, processed: 0, fallback: 0, overflow: 0,
     failures: 0, timeouts: 0, uncertain: 0};
+  // Keep reason counters local. The writer's ledger snapshot can lag a second.
+  const missingReasons = {wsIncompleteAfterInterrupt: 0, wsIncomplete: 0, wsInvalid: 0,
+    wsOversize: 0, wsUnavailable: 0, httpAbsent: 0, httpInvalid: 0, httpOversize: 0,
+    httpEncoding: 0, httpBusy: 0, httpBacklog: 0, httpDecode: 0, httpEmpty: 0};
+  let prewarms = 0;
   let worker = null, snapshot = null, queued = [], inflight = 0, durable = 0;
   let immediate, watchdog, closing = false, closed = false, closeSent = false;
   const callbacks = [];
@@ -154,9 +159,14 @@ function createMemberAccounting({directory, activity, memberTokens, background =
     }
   }
 
-  function record(id, at, turn, durationMs, eligible, usage, http = false) {
+  function record(id, at, turn, durationMs, eligible, usage, http = false, reason) {
     if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) ||
         !Number.isSafeInteger(at) || at < 0 || at > Date.now() + BUCKET) return;
+    if (eligible && !usage) {
+      const fallback = turn ? 'wsUnavailable' : 'httpAbsent';
+      missingReasons[typeof reason === 'string' && Object.hasOwn(missingReasons, reason) ? reason : fallback]++;
+    }
+    if (turn?.prewarm) prewarms++;
     const row = {id, at, http, requestBytes: turn ? number(turn.requestBytes) : null,
       responseBytes: number(turn?.responseBytes), durationMs: number(durationMs), eligible,
       inputTokens: number(usage?.inputTokens), outputTokens: number(usage?.outputTokens),
@@ -187,18 +197,19 @@ function createMemberAccounting({directory, activity, memberTokens, background =
   function tokenStatus() {
     const result = memberTokens.status();
     if (snapshot) for (const key of Object.keys(result)) result[key] += snapshot.tokens[key];
-    return result;
+    return {...result, prewarms, missingReasons: {...missingReasons}};
   }
   return {
     recordTurn(id, turn, durationMs, ended = Date.now()) {
-      record(id, ended, turn, durationMs, turn.statusCode === 200 && !turn.aborted, turn.usage);
+      record(id, ended, turn, durationMs, turn.statusCode === 200 && !turn.aborted && !turn.prewarm,
+        turn.usage, false, turn.usageReason);
     },
     // An HTTP body can finish before its asynchronous token decoder. Preserve
     // one immediate activity save and handle the separate token report later.
     recordHttp(id, stats, ended = Date.now()) {
       record(id, ended, stats, stats.durationMs, false, null, true);
     },
-    recordTokens(id, usage, ended = Date.now()) { record(id, ended, null, 0, true, usage); },
+    recordTokens(id, usage, ended = Date.now(), reason) { record(id, ended, null, 0, true, usage, false, reason); },
     tokenStatus, close,
     status: () => ({...counters, failures: counters.failures + (snapshot?.errors || 0),
       ready: !!worker && !!snapshot, background: !!worker, inflight, queued: queued.length,

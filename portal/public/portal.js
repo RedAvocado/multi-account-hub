@@ -390,12 +390,17 @@ function activityBoard(root, self, element, number, bytes) {
   header.append(intro, actions); root.replaceChildren(header, body);
   function tokenUsage(tokens, requests) {
     const valid = ['inputTokens', 'outputTokens', 'cachedTokens', 'totalTokens', 'usageSamples', 'eligibleRequests']
-      .every(key => Number.isSafeInteger(tokens?.[key]) && tokens[key] >= 0) && tokens.usageSamples <= tokens.eligibleRequests;
+      .every(key => Number.isSafeInteger(tokens?.[key]) && tokens[key] >= 0) &&
+      tokens.usageSamples <= tokens.eligibleRequests &&
+      tokens.cachedTokens <= tokens.inputTokens && tokens.inputTokens + tokens.outputTokens === tokens.totalTokens;
     const samples = valid ? tokens.usageSamples : 0;
     const eligible = valid ? tokens.eligibleRequests : 0;
-    const coverage = eligible ? `Reports for ${number(samples)} of ${number(eligible)} tracked requests` +
-      (eligible === requests ? '' : ` (${number(requests)} requests overall)`) : 'No token reports available';
-    const partial = samples !== eligible || eligible !== requests;
+    // The two ledgers save separately, so tracked requests can briefly be ahead.
+    const overall = Math.max(requests, eligible);
+    const coverage = valid ? `Reports for ${number(samples)} of ${number(eligible)} tracked requests` +
+      (eligible === overall ? '' : ` (${number(overall)} requests overall)`) : 'No token reports available';
+    // All requests include both older activity and failures, which we can't tell apart.
+    const partial = samples > 0 && overall - samples > overall / 20;
     const total = samples ? tokens.totalTokens : null;
     const label = total === null ? 'Tokens unavailable' :
       `${total < 10000 ? number(total) : compact.format(total)} tokens${partial ? ' · partial' : ''}`;
@@ -404,7 +409,8 @@ function activityBoard(root, self, element, number, bytes) {
       `${number(total)} total · ${number(tokens.inputTokens)} input (${number(tokens.cachedTokens)} cached) · ${number(tokens.outputTokens)} output` : '';
     const details = [breakdown, coverage].filter(Boolean).join(' · ');
     summary.title = details;
-    if (samples) summary.setAttribute('aria-label', `${number(total)} tokens${partial ? ', partial' : ''}. ${coverage}.`);
+    const spoken = samples ? `${number(total)} tokens${partial ? ', partial' : ''}` : label;
+    summary.setAttribute('aria-label', `${spoken}. ${coverage}.`);
     return {summary, details};
   }
   function draw() {
@@ -414,7 +420,7 @@ function activityBoard(root, self, element, number, bytes) {
     title.textContent = solo ? 'Member activity' : 'Team leaderboard';
     body.replaceChildren();
     if (!rows.length) { body.append(element('p', 'The board is waiting for its first member.', 'board-empty')); return; }
-    if (expanded) body.append(element('p', 'Token totals use provider reports from successful model requests. Input includes cached tokens. Older activity, failed requests and missing reports can leave gaps.', 'board-token-guide'));
+    if (expanded) body.append(element('p', 'Token totals use provider reports from successful model requests. Input includes cached tokens. “Partial” means more than 5% of requests have no token report. Older activity and failed requests count toward that gap.', 'board-token-guide'));
     if (!rows[0].requests) body.append(element('p', 'A quiet stretch. The next request gets things moving.', 'board-empty'));
     const podium = element('div', undefined, 'board-podium'), list = element('div', undefined, 'board-list');
     const high = Math.max(...people.map(person => person.windows?.tenMinutes?.requests || 0));

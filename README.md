@@ -301,8 +301,13 @@ Those gaps cannot be reconstructed from team-wide data.
 received for successful requests. Cached input is included in input. The gateway
 uses provider-reported usage once per response, excluding failed requests and
 token-count utilities. Missing or inconsistent reports, unsupported encodings
-and oversized events can leave partial coverage. An unavailable count is never
-estimated from traffic. This measures observed usage, not the provider's bill.
+and oversized events can leave gaps. Totals are never estimated and may differ
+from the provider's bill.
+
+The leaderboard marks a total **partial** when more than 5% of all requests
+lack a token report. Failed requests and requests made before tracking began
+count toward that gap. Hover over the total or open **Token details** for exact
+counts. Without any reports, the leaderboard shows **Tokens unavailable**.
 
 The gateway retains activity buckets privately for 90 days. A separate private
 `member-tokens.json` holds up to a week of ten-minute counters keyed by the same

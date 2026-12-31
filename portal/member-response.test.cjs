@@ -48,3 +48,18 @@ test('bounded decoder pool releases slots on cancellation and flushes a pending 
   assert.deepEqual(results, [null]);
   assert.equal(decoderStatus().active, 0);
 });
+
+test('unavailable HTTP observations report bounded reasons only when finished', async () => {
+  for (const [encoding, data, reason] of [
+    ['identity', 'data: {}\n\n', 'httpAbsent'],
+    ['gzip', zlib.gzipSync('data: {"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":5}}\n\n'), 'httpInvalid'],
+    ['identity', 'data: ' + 'x'.repeat(524289) + '\n\n', 'httpOversize'],
+    ['other', reply, 'httpEncoding'], ['gzip', reply, 'httpDecode'],
+    ['gzip', Buffer.alloc(512*1024+1), 'httpBacklog'],
+  ]) {
+    const observer = observe(encoding);
+    observer.feed(Buffer.from(data));
+    const result = await new Promise(resolve => observer.finish('codex', (...args) => resolve(args)));
+    assert.deepEqual(result, [null, reason]);
+  }
+});

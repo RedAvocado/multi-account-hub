@@ -222,3 +222,25 @@ test('shutdown cannot hang waiting for a worker which never became ready', async
   assert.equal(app.status().uncertain, 0);
   assert.equal(summary(user).totalTokens, 15);
 });
+
+test('prewarms keep activity, only successful generation misses contribute to fixed reason counters', async t => {
+  const {app, activity, summary} = fixture(t);
+  app.recordTurn(id, {...turn, usage: null, prewarm: true}, 1);
+  app.recordTurn(id, {...turn, usage: null, usageReason: 'wsIncompleteAfterInterrupt'}, 1);
+  app.recordTurn(id, {...turn, usage: null, usageReason: 'private'}, 1);
+  app.recordTurn(id, {...turn, usage: null, statusCode: 499, aborted: true}, 1);
+  app.recordTurn(id, turn, 1);
+  app.recordTokens(id, null, Date.now(), 'httpOversize');
+  await close(app);
+  activity.close();
+  assert.deepEqual(summary(user), {requests: 5, requestBytes: 70, responseBytes: 350, durationMs: 5,
+    ...usage, usageSamples: 1, eligibleRequests: 4});
+  const status = app.tokenStatus();
+  assert.equal(status.prewarms, 1);
+  assert.equal(status.missing, 3);
+  assert.equal(status.missingReasons.wsIncompleteAfterInterrupt, 1);
+  assert.equal(status.missingReasons.wsUnavailable, 1);
+  assert.equal(status.missingReasons.httpOversize, 1);
+  assert.equal(Object.values(status.missingReasons).reduce((a, b) => a + b), 3);
+  assert(!JSON.stringify(status).includes('private'));
+});

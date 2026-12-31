@@ -95,3 +95,66 @@ test('older activity, missing reports and inconsistent counters never imply zero
   assert.match(findClass(root, 'board-token-guide').textContent, /Older activity/);
   assert.match(findClass(root, 'board-token-detail').textContent, /4 of 4 tracked requests \(12 requests overall\)/);
 });
+
+test('partial means more than 5% of all requests lack reports, with exact coverage either way', () => {
+  const root = element('div'), render = context.activityBoard(root, 'sam', element, String, String);
+  detailsButton(root).click();
+  for (const [requests, eligibleRequests, usageSamples, partial] of [
+    [100, 100, 96, false], [100, 100, 95, false], [100, 100, 94, true],
+    [10000, 10000, 9501, false], [10000, 10000, 9499, true],
+    [100, 97, 95, false], [100, 97, 94, true],
+    [143, 143, 140, false], [56190, 56038, 55837, false],
+    [7853, 7851, 7688, false], [1961, 1960, 1886, false],
+    [118449, 93343, 92306, true], [99972, 66517, 65201, true], [5236, 578, 552, true],
+  ]) {
+    const row = person('sam', requests, 0, 0);
+    row.windows.week.tokens = {...report, eligibleRequests, usageSamples};
+    render([row]);
+    const summary = findClass(root, 'board-tokens');
+    const coverage = `Reports for ${usageSamples} of ${eligibleRequests} tracked requests` +
+      (requests === eligibleRequests ? '' : ` (${requests} requests overall)`);
+    assert.match(summary.textContent, partial ? /tokens · partial$/ : /tokens$/, coverage);
+    assert.equal(summary.attributes['aria-label'], `12345 tokens${partial ? ', partial' : ''}. ${coverage}.`);
+    assert.equal(summary.title, `12345 total · 12000 input (6789 cached) · 345 output · ${coverage}`);
+    assert.equal(findClass(root, 'board-token-detail').textContent, summary.title);
+  }
+});
+
+test('zero reports keep exact coverage without displaying a token total', () => {
+  const root = element('div'), render = context.activityBoard(root, 'sam', element, String, String);
+  detailsButton(root).click();
+  for (const requests of [0, 4]) {
+    const row = person('sam', requests, 0, 0);
+    row.windows.week.tokens = {inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0,
+      usageSamples: 0, eligibleRequests: requests};
+    render([row]);
+    const summary = findClass(root, 'board-tokens');
+    assert.equal(summary.textContent, 'Tokens unavailable');
+    assert.equal(summary.title, `Reports for 0 of ${requests} tracked requests`);
+    assert.equal(findClass(root, 'board-token-detail').textContent, summary.title);
+    assert.equal(summary.attributes['aria-label'], `Tokens unavailable. ${summary.title}.`);
+  }
+});
+
+test('tracked requests briefly ahead of the request counter keep the total', () => {
+  const root = element('div'), render = context.activityBoard(root, 'sam', element, String, String);
+  const row = person('sam', 99, 0, 0);
+  row.windows.week.tokens = {...report, eligibleRequests: 100, usageSamples: 100};
+  render([row]);
+  const summary = findClass(root, 'board-tokens');
+  assert.match(summary.textContent, /tokens$/);
+  assert.match(summary.title, /Reports for 100 of 100 tracked requests$/);
+});
+
+test('invalid report counts and inconsistent token totals stay unavailable', () => {
+  const root = element('div'), render = context.activityBoard(root, 'sam', element, String, String);
+  for (const [requests, changes] of [
+    [4, {usageSamples: 1.5}], [4, {eligibleRequests: -1}], [4, {usageSamples: 5}],
+    [4, {cachedTokens: 12001}], [4, {totalTokens: 12346}],
+  ]) {
+    const row = person('sam', requests, 0, 0);
+    row.windows.week.tokens = {...report, ...changes};
+    render([row]);
+    assert.equal(findClass(root, 'board-tokens').textContent, 'Tokens unavailable');
+  }
+});
