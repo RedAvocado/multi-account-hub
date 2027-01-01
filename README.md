@@ -256,6 +256,13 @@ If the provider has nothing to reset, the credit can still expire unused.
 Only a confirmed successful reset followed by verified usable quota clears a
 routing cooldown. This service never buys credits or interrupts model streams.
 
+A Codex account that runs out stays out of rotation until the reset time the
+provider gave. If the provider refills the plan sooner, the monitor puts the
+account back into rotation within a few minutes. It needs two usage readings in
+a row with at least 5% left and then a fresh check that the provider allows
+requests. Paused accounts, holds ending within ten minutes and holds with other
+causes are left alone. Each account is tried at most once every 15 minutes.
+
 Claude banked limit resets are shown the same way. The hub reads them with
 each Claude usage read (`/api/oauth/usage?cedar_ember=1`) and shows them on the
 website, in `/v1/usage` (`bankedResets`, `resetExpirations[]`, `resetGrants[]`)
