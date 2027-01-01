@@ -46,8 +46,13 @@ routing:
     overload-hold-seconds: 240
 requests:
   streaming:
-    # Pings every 15s keep held WebSocket turns open through a tunnel.
-    keepalive-seconds: 15
+    # Pings every 30s keep held WebSocket turns open through a tunnel. Heartbeats
+    # also run before the first token, so slow thinking models do not end in
+    # Cloudflare 524s. Errors before the first heartbeat keep their HTTP status;
+    # later ones arrive inside the stream. Genuine errors arrive within ~20s, so
+    # keep this at 30 rather than lower.
+    keepalive-seconds: 30
+    send-keepalive-before-ft: true
 plugins:
   enabled: true
   dir: "/Users/YOUR_USER/.local/share/cliproxy-hub/plugins"
